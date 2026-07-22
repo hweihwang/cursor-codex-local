@@ -1,0 +1,18 @@
+{
+  "model": "ccl-gpt-5.6-sol",
+  "input": [
+    { "type": "message", "role": "system", "content": [{ "type": "input_text", "text": "Use repository tools." }] },
+    { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": "Inspect the fixture." }] }
+  ],
+  "tools": [
+    { "type": "function", "function": { "name": "read_file", "description": "Read a file", "parameters": { "type": "object", "properties": { "path": { "type": "string" } }, "required": ["path"] } } },
+    { "type": "custom", "name": "ApplyPatch", "format": { "type": "grammar", "syntax": "lark", "definition": "start: /.+/" } }
+  ],
+  "reasoning": { "effort": "medium", "summary": "auto" },
+  "stream": true,
+  "stream_options": { "include_usage": true, "reasoning_summary_delivery": "sequential_cutoff" },
+  "store": true,
+  "prompt_cache_options": { "mode": "implicit", "ttl": "30m" },
+  "client_metadata": { "session_id": "fixture-conversation", "thread_id": "fixture-thread" },
+  "user": "fixture-conversation"
+}

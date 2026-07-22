@@ -1,0 +1,4 @@
+{"type":"response.custom_tool_call_input.delta","output_index":2,"delta":"*** Begin "}
+{"type":"response.custom_tool_call_input.delta","output_index":2,"delta":"Patch"}
+{"type":"response.output_item.done","output_index":2,"item":{"type":"custom_tool_call","id":"item_patch","call_id":"call_patch","name":"ApplyPatch","input":"*** Begin Patch"}}
+{"type":"response.completed","response":{"id":"resp_patch","status":"completed","output":[]}}

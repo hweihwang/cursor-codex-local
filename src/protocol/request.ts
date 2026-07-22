@@ -1,0 +1,758 @@
+import { createHash } from "node:crypto";
+import { AppError } from "../errors.ts";
+import type { PublishedModel } from "../models.ts";
+import { isReasoningEffort, type JsonObject, type NormalizedRequest, type ReasoningEffort } from "../types.ts";
+import { CODEX_ID_LIMIT, IdentifierMap, normalizeToolName } from "./ids.ts";
+import { sanitizeReasoningItem } from "./reasoning.ts";
+
+const ALLOWED_FIELDS = new Set([
+  "model", "instructions", "input", "tools", "tool_choice", "parallel_tool_calls",
+  "reasoning", "store", "stream", "include", "service_tier", "prompt_cache_key",
+  "text", "client_metadata", "prompt_cache_options", "prompt_cache_retention",
+]);
+const REASONING_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
+const REASONING_CONTEXTS = new Set(["auto", "current_turn", "all_turns"]);
+const BUILT_IN_TOOL_TYPES = new Set(["web_search", "tool_search"]);
+const MAX_CLIENT_METADATA_HEADER_BYTES = 32 * 1024;
+
+export interface NormalizeOptions {
+  installationId: string;
+  defaultModel: string;
+  defaultReasoningEffort: ReasoningEffort | null;
+  models?: readonly PublishedModel[];
+}
+
+export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): NormalizedRequest {
+  const wantsStream = raw.stream !== false;
+  const streamOptions = asObject(raw.stream_options);
+  const wantsUsage = streamOptions?.include_usage === true;
+  const directResponses = Array.isArray(raw.input) && !Array.isArray(raw.messages);
+  if (!directResponses && !Array.isArray(raw.messages)) {
+    throw new AppError('request must contain an "input" or "messages" array', 400, "invalid_request_error");
+  }
+
+  const publicModel = typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : options.defaultModel;
+  const fast = publicModel.endsWith("-extra");
+  const upstreamModel = resolveUpstreamModel(fast ? publicModel.slice(0, -6) : publicModel);
+  const selectedModel = options.models?.find((model) => model.publicId === (fast ? publicModel.slice(0, -6) : publicModel) || model.slug === upstreamModel);
+  const reverseToolNames = new Map<string, string>();
+  const toolNames = new Map<string, string>();
+  const tools = normalizeTools(raw.tools, toolNames, reverseToolNames);
+
+  const out: JsonObject = {};
+  if (directResponses) {
+    for (const [key, value] of Object.entries(raw)) {
+      if (ALLOWED_FIELDS.has(key)) out[key] = structuredClone(value);
+    }
+    const lifted = liftInstructions(out.input, out.instructions);
+    out.input = sanitizeInput(lifted.input, toolNames);
+    out.instructions = lifted.instructions;
+  } else {
+    const converted = convertMessages(raw.messages as unknown[], raw.instructions, toolNames, tools);
+    out.input = sanitizeInput(converted.input, toolNames);
+    out.instructions = converted.instructions;
+    if (raw.text !== undefined) out.text = structuredClone(raw.text);
+    if (raw.client_metadata !== undefined) out.client_metadata = structuredClone(raw.client_metadata);
+  }
+  if (raw.client_metadata !== undefined) out.client_metadata = normalizeClientMetadata(raw.client_metadata);
+
+  out.model = upstreamModel;
+  out.store = false;
+  out.stream = true;
+  const promptCacheKey = normalizeCacheKey(firstNonEmptyString(
+    raw.prompt_cache_key,
+    raw.user,
+    clientIdentity(raw.client_metadata),
+  ) ?? derivedPromptCacheKey(options.installationId, publicModel, out.input));
+  out.prompt_cache_key = promptCacheKey;
+  if ((fast || raw.service_tier === "priority") && selectedModel && !selectedModel.supportsPriority) {
+    throw new AppError(`priority service tier is not supported by ${publicModel}`, 400, "invalid_request_error");
+  }
+  if (fast || raw.service_tier === "priority") out.service_tier = "priority";
+  else delete out.service_tier;
+
+  const reasoning = asObject(raw.reasoning) ? { ...asObject(raw.reasoning)! } : {};
+  const effortValue = reasoning.effort ?? raw.reasoning_effort ?? options.defaultReasoningEffort ?? selectedModel?.defaultReasoningEffort ?? "medium";
+  if (!isReasoningEffort(effortValue)) {
+    throw new AppError(`unsupported reasoning effort: ${String(effortValue)}`, 400, "invalid_request_error");
+  }
+  if (selectedModel && !selectedModel.supportedReasoningEfforts.includes(effortValue)) {
+    throw new AppError(
+      `reasoning effort ${effortValue} is not supported by ${publicModel}; supported values: ${selectedModel.supportedReasoningEfforts.join(", ")}`,
+      400,
+      "invalid_request_error",
+    );
+  }
+  reasoning.effort = effortValue;
+  if (reasoning.summary === undefined) reasoning.summary = "auto";
+  if (typeof reasoning.summary !== "string" || !REASONING_SUMMARIES.has(reasoning.summary)) {
+    throw new AppError(`unsupported reasoning summary: ${String(reasoning.summary)}`, 400, "invalid_request_error");
+  }
+  if (reasoning.summary === "none" || selectedModel?.supportsReasoningSummary === false) delete reasoning.summary;
+  if (reasoning.context !== undefined && (typeof reasoning.context !== "string" || !REASONING_CONTEXTS.has(reasoning.context))) {
+    throw new AppError(`unsupported reasoning context: ${String(reasoning.context)}`, 400, "invalid_request_error");
+  }
+  if (selectedModel?.useResponsesLite) reasoning.context = "all_turns";
+  out.reasoning = reasoning;
+
+  const summaryDelivery = streamOptions?.reasoning_summary_delivery;
+  if (summaryDelivery !== undefined && summaryDelivery !== "sequential_cutoff") {
+    throw new AppError(`unsupported reasoning summary delivery: ${String(summaryDelivery)}`, 400, "invalid_request_error");
+  }
+  if (summaryDelivery === "sequential_cutoff" && reasoning.summary !== undefined) {
+    out.stream_options = { reasoning_summary_delivery: summaryDelivery };
+  }
+
+  normalizePromptCaching(raw, out, upstreamModel);
+
+  const include = Array.isArray(raw.include) ? [...raw.include] : [];
+  if (!include.includes("reasoning.encrypted_content")) include.push("reasoning.encrypted_content");
+  out.include = include;
+
+  if (tools.length > 0) {
+    if (selectedModel && !selectedModel.supportsWebSearch && tools.some((tool) => tool.type === "web_search")) {
+      throw new AppError(`web_search is not supported by ${publicModel}`, 400, "invalid_request_error");
+    }
+    out.tools = tools;
+    out.tool_choice = normalizeToolChoice(raw.tool_choice, toolNames) ?? "auto";
+    out.parallel_tool_calls = selectedModel?.supportsParallelToolCalls === false
+      ? false : typeof raw.parallel_tool_calls === "boolean" ? raw.parallel_tool_calls : true;
+  } else {
+    delete out.tools;
+    delete out.tool_choice;
+    delete out.parallel_tool_calls;
+  }
+
+  normalizeInputCapabilities(out.input, selectedModel, publicModel);
+  normalizeTextControls(out, selectedModel, publicModel);
+  if (selectedModel?.useResponsesLite) applyResponsesLite(out, tools);
+
+  return {
+    upstream: out,
+    wantsStream,
+    wantsUsage,
+    publicModel,
+    upstreamModel,
+    promptCacheKey,
+    reverseToolNames,
+    useResponsesLite: selectedModel?.useResponsesLite === true,
+  };
+}
+
+export function resolveUpstreamModel(publicModel: string): string {
+  if (publicModel.startsWith("ccl-")) return publicModel.slice(4);
+  if (publicModel.startsWith("ccl/")) return publicModel.slice(4);
+  return publicModel;
+}
+
+function normalizeTools(raw: unknown, toolNames: Map<string, string>, reverse: Map<string, string>): JsonObject[] {
+  if (!Array.isArray(raw)) return [];
+  const output: JsonObject[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const value = raw[index];
+    const tool = asObject(value);
+    if (!tool || typeof tool.type !== "string") {
+      throw new AppError(`tools[${index}] must be an object with a type`, 400, "invalid_request_error");
+    }
+    if (tool.type === "function") {
+      const nested = asObject(tool.function);
+      const source = nested ?? tool;
+      if (typeof source.name !== "string" || !source.name.trim()) {
+        throw new AppError(`tools[${index}] function name is required`, 400, "invalid_request_error");
+      }
+      const name = rememberToolName(source.name, toolNames, reverse);
+      const flattened: JsonObject = {
+        type: "function",
+        name,
+        parameters: asObject(source.parameters) ?? { type: "object", properties: {} },
+      };
+      if (typeof source.description === "string") flattened.description = source.description;
+      if (typeof source.strict === "boolean") flattened.strict = source.strict;
+      output.push(flattened);
+      continue;
+    }
+    if (tool.type === "custom") {
+      if (typeof tool.name !== "string" || !tool.name.trim()) {
+        throw new AppError(`tools[${index}] custom tool name is required`, 400, "invalid_request_error");
+      }
+      const clone = structuredClone(tool);
+      clone.name = rememberToolName(tool.name, toolNames, reverse);
+      output.push(clone);
+      continue;
+    }
+    if (tool.type === "namespace") {
+      if (typeof tool.name !== "string" || !tool.name.trim() || !Array.isArray(tool.tools)) {
+        throw new AppError(`tools[${index}] namespace requires a name and tools array`, 400, "invalid_request_error");
+      }
+      const originalNamespace = tool.name;
+      const namespace = rememberToolName(originalNamespace, toolNames, reverse);
+      for (const child of tool.tools) {
+        if (asObject(child)?.type !== "function") {
+          throw new AppError(`tools[${index}] namespace children must be function tools`, 400, "invalid_request_error");
+        }
+      }
+      const children = normalizeTools(tool.tools, toolNames, reverse);
+      for (let childIndex = 0; childIndex < tool.tools.length; childIndex += 1) {
+        const originalChild = asObject(tool.tools[childIndex]);
+        const normalizedChild = children[childIndex];
+        const originalChildName = typeof originalChild?.name === "string"
+          ? originalChild.name : typeof asObject(originalChild?.function)?.name === "string" ? asObject(originalChild?.function)!.name as string : null;
+        if (!originalChildName || typeof normalizedChild?.name !== "string") continue;
+        const originalQualified = qualifyToolName(originalNamespace, originalChildName);
+        const normalizedQualified = qualifyToolName(namespace, normalizedChild.name);
+        toolNames.set(originalQualified, normalizedQualified);
+        reverse.set(normalizedQualified, originalQualified);
+      }
+      const clone = structuredClone(tool);
+      clone.name = namespace;
+      if (typeof clone.description !== "string") clone.description = `Tools in the ${originalNamespace} namespace.`;
+      clone.tools = children;
+      output.push(clone);
+      continue;
+    }
+    if (tool.type === "tool_search") {
+      if (tool.execution !== "client" && tool.execution !== "server") {
+        throw new AppError(`tools[${index}] tool_search execution must be client or server`, 400, "invalid_request_error");
+      }
+      if (typeof tool.description !== "string" || !asObject(tool.parameters)) {
+        throw new AppError(`tools[${index}] tool_search requires description and parameters`, 400, "invalid_request_error");
+      }
+      output.push(structuredClone(tool));
+      continue;
+    }
+    if (BUILT_IN_TOOL_TYPES.has(tool.type)) {
+      output.push(structuredClone(tool));
+      continue;
+    }
+    throw new AppError(`unsupported tool type: ${tool.type}`, 400, "invalid_request_error");
+  }
+  return output;
+}
+
+function rememberToolName(original: string, names: Map<string, string>, reverse: Map<string, string>): string {
+  const normalized = normalizeToolName(original);
+  names.set(original, normalized);
+  reverse.set(normalized, original);
+  return normalized;
+}
+
+function normalizeToolChoice(raw: unknown, toolNames: Map<string, string>): unknown {
+  if (typeof raw === "string") return raw;
+  const choice = asObject(raw);
+  if (!choice) return undefined;
+  if (choice.type === "function") {
+    const fn = asObject(choice.function);
+    const original = typeof fn?.name === "string" ? fn.name : typeof choice.name === "string" ? choice.name : null;
+    if (original) return { type: "function", name: toolNames.get(original) ?? normalizeToolName(original) };
+  }
+  if (choice.type === "custom" && typeof choice.name === "string") {
+    return { ...choice, name: toolNames.get(choice.name) ?? normalizeToolName(choice.name) };
+  }
+  if (choice.type === "namespace" && typeof choice.name === "string") {
+    return { ...choice, name: toolNames.get(choice.name) ?? normalizeToolName(choice.name) };
+  }
+  return structuredClone(choice);
+}
+
+function liftInstructions(input: unknown, existing: unknown): { input: unknown[]; instructions: string } {
+  const instructions: string[] = typeof existing === "string" && existing.trim() ? [existing.trim()] : [];
+  const remaining: unknown[] = [];
+  for (const value of Array.isArray(input) ? input : []) {
+    const item = asObject(value);
+    if (item && (item.type === undefined || item.type === "message") && (item.role === "system" || item.role === "developer")) {
+      const text = contentText(item.content);
+      if (text) instructions.push(text);
+    } else {
+      remaining.push(value);
+    }
+  }
+  return { input: remaining, instructions: instructions.join("\n\n") };
+}
+
+function convertMessages(
+  rawMessages: unknown[],
+  existingInstructions: unknown,
+  toolNames: Map<string, string>,
+  tools: JsonObject[],
+): { input: JsonObject[]; instructions: string } {
+  const instructions: string[] = typeof existingInstructions === "string" && existingInstructions.trim()
+    ? [existingInstructions.trim()] : [];
+  const customNames = new Set(tools.filter((tool) => tool.type === "custom").map((tool) => String(tool.name)));
+  const calls = new Map<string, { type: "function_call" | "custom_tool_call" | "tool_search_call"; name: string; payload: string; item: JsonObject }>();
+  const outputs = new Map<string, JsonObject>();
+  const hasClientToolSearch = tools.some((tool) => tool.type === "tool_search" && tool.execution === "client");
+
+  rawMessages.forEach((value, messageIndex) => {
+    const message = asObject(value);
+    if (!message) return;
+    for (const item of responseItems(message)) {
+      if (item.type === "tool_search_call" && item.execution === "client") {
+        const callId = typeof item.call_id === "string" ? item.call_id : typeof item.id === "string" ? item.id : null;
+        if (!callId || calls.has(callId)) continue;
+        const payload = stringOrJson(item.arguments);
+        calls.set(callId, { type: "tool_search_call", name: "tool_search", payload, item: { ...item, call_id: callId } });
+        continue;
+      }
+      if (item.type !== "function_call" && item.type !== "custom_tool_call") continue;
+      if (typeof item.call_id !== "string" || typeof item.name !== "string" || calls.has(item.call_id)) continue;
+      const custom = item.type === "custom_tool_call";
+      const name = toolNames.get(item.name) ?? normalizeToolName(item.name);
+      const payload = custom ? stringOrJson(item.input) : stringOrJson(item.arguments);
+      calls.set(item.call_id, {
+        type: item.type,
+        name,
+        payload,
+        item: { ...item, name },
+      });
+    }
+    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+      message.tool_calls.forEach((rawCall, callIndex) => {
+        const call = asObject(rawCall);
+        const fn = asObject(call?.function);
+        if (!call || !fn || typeof fn.name !== "string") return;
+        const id = typeof call.id === "string" && call.id ? call.id : `call_${messageIndex}_${callIndex}`;
+        if (calls.has(id)) return;
+        const name = toolNames.get(fn.name) ?? normalizeToolName(fn.name);
+        const payload = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? {});
+        const custom = customNames.has(name) || call.type === "custom";
+        const toolSearch = hasClientToolSearch && fn.name === "tool_search";
+        calls.set(id, {
+          type: toolSearch ? "tool_search_call" : custom ? "custom_tool_call" : "function_call",
+          name,
+          payload,
+          item: toolSearch
+            ? { type: "tool_search_call", call_id: id, execution: "client", arguments: parseJsonOrString(payload) }
+            : custom
+            ? { type: "custom_tool_call", call_id: id, name, input: payload }
+            : { type: "function_call", call_id: id, name, arguments: payload },
+        });
+      });
+    }
+    if (message.role === "tool" && typeof message.tool_call_id === "string" && !outputs.has(message.tool_call_id)) {
+      outputs.set(message.tool_call_id, message);
+    }
+  });
+
+  const validCalls = new Set([...calls.keys()].filter((id) => outputs.has(id)));
+  const emittedOutputs = new Set<string>();
+  const input: JsonObject[] = [];
+  rawMessages.forEach((value, messageIndex) => {
+    const message = asObject(value);
+    if (!message || typeof message.role !== "string") return;
+    if (message.role === "system" || message.role === "developer") {
+      const text = contentText(message.content);
+      if (text) instructions.push(text);
+      return;
+    }
+    if (message.role === "tool") {
+      const id = typeof message.tool_call_id === "string" ? message.tool_call_id : "";
+      const call = calls.get(id);
+      if (!call || !validCalls.has(id) || emittedOutputs.has(id)) return;
+      emittedOutputs.add(id);
+      input.push(call.type === "tool_search_call"
+        ? {
+          type: "tool_search_output",
+          call_id: id,
+          status: "completed",
+          execution: "client",
+          tools: toolSearchTools(message.content),
+        }
+        : {
+          type: call.type === "custom_tool_call" ? "custom_tool_call_output" : "function_call_output",
+          call_id: id,
+          output: toolOutput(message.content),
+        });
+      return;
+    }
+    if (message.role !== "user" && message.role !== "assistant") return;
+    const returnedItems = message.role === "assistant" ? responseItems(message) : [];
+    if (returnedItems.length > 0) {
+      input.push(...returnedItems);
+    }
+    const hasReturnedMessage = returnedItems.some((item) => item.type === "message" && item.role === message.role);
+    const content = hasReturnedMessage ? [] : toResponsesContent(message.content, message.role);
+    if (content.length > 0) input.push({ type: "message", role: message.role, content });
+    if (message.role === "assistant") {
+      if (!returnedItems.some((item) => item.type === "reasoning") && typeof message.reasoning_content === "string" && message.reasoning_content) {
+        input.push({ type: "reasoning", summary: [{ type: "summary_text", text: message.reasoning_content }] });
+      }
+    }
+    if (message.role === "assistant" && Array.isArray(message.tool_calls)) {
+      const returnedCallIds = new Set(returnedItems.flatMap((item) => typeof item.call_id === "string" ? [item.call_id] : []));
+      message.tool_calls.forEach((rawCall, callIndex) => {
+        const callObject = asObject(rawCall);
+        const id = typeof callObject?.id === "string" && callObject.id
+          ? callObject.id : `call_${messageIndex}_${callIndex}`;
+        const call = calls.get(id);
+        if (call && validCalls.has(id) && !returnedCallIds.has(id)) input.push(call.item);
+      });
+    }
+  });
+  return { input, instructions: instructions.join("\n\n") };
+}
+
+function sanitizeInput(raw: unknown, toolNames: Map<string, string>): JsonObject[] {
+  const items = Array.isArray(raw)
+    ? raw.map((value) => asObject(value)).filter((item): item is JsonObject => !!item).map((item) => structuredClone(item))
+    : [];
+  const declared = new Map<string, "function_call_output" | "custom_tool_call_output" | "tool_search_output">();
+  const outputs = new Set<string>();
+  const emittedCalls = new Set<string>();
+  items.forEach((item, index) => {
+    if (item.type !== "function_call" && item.type !== "custom_tool_call" && !(item.type === "tool_search_call" && item.execution === "client")) return;
+    if (typeof item.call_id !== "string" || !item.call_id) {
+      item.call_id = typeof item.id === "string" && item.id ? item.id : `call_${index}`;
+    }
+    if (!declared.has(item.call_id as string)) {
+      declared.set(
+        item.call_id as string,
+        item.type === "custom_tool_call" ? "custom_tool_call_output" : item.type === "tool_search_call" ? "tool_search_output" : "function_call_output",
+      );
+    }
+  });
+  const idMap = new IdentifierMap();
+  const result: JsonObject[] = [];
+  for (let item of items) {
+    if (item.type === "reasoning") {
+      if (typeof item.id === "string" && item.id.length > CODEX_ID_LIMIT) delete item.id;
+      const reasoning = sanitizeReasoningItem(item);
+      if (!reasoning) continue;
+      item = reasoning;
+    }
+    if (item.type === "function_call" || item.type === "custom_tool_call" || (item.type === "tool_search_call" && item.execution === "client")) {
+      const callId = item.call_id as string;
+      if (emittedCalls.has(callId)) continue;
+      emittedCalls.add(callId);
+    }
+    if (item.type === "function_call_output" || item.type === "custom_tool_call_output" || (item.type === "tool_search_output" && item.execution === "client")) {
+      if (typeof item.call_id !== "string" || !declared.has(item.call_id) || outputs.has(item.call_id)) continue;
+      outputs.add(item.call_id);
+      item.type = declared.get(item.call_id)!;
+    }
+    if (typeof item.id === "string") item.id = idMap.normalize(item.id);
+    if (typeof item.call_id === "string") item.call_id = idMap.normalize(item.call_id);
+    if ((item.type === "function_call" || item.type === "custom_tool_call") && typeof item.name === "string") {
+      item.name = toolNames.get(item.name) ?? normalizeToolName(item.name);
+    }
+    result.push(item);
+  }
+  return result.filter((item) => {
+    if ((item.type === "function_call" || item.type === "custom_tool_call" || (item.type === "tool_search_call" && item.execution === "client")) && typeof item.call_id === "string") {
+      return outputs.has(idMap.original(item.call_id));
+    }
+    return true;
+  });
+}
+
+function toResponsesContent(raw: unknown, role: string): JsonObject[] {
+  const textType = role === "assistant" ? "output_text" : "input_text";
+  if (typeof raw === "string") return raw ? [{ type: textType, text: raw }] : [];
+  if (!Array.isArray(raw)) return [];
+  const result: JsonObject[] = [];
+  for (const value of raw) {
+    const part = asObject(value);
+    if (!part) continue;
+    if ((part.type === "text" || part.type === "input_text" || part.type === "output_text") && typeof part.text === "string") {
+      const text: JsonObject = { type: textType, text: part.text };
+      if (part.prompt_cache_breakpoint !== undefined) text.prompt_cache_breakpoint = structuredClone(part.prompt_cache_breakpoint);
+      result.push(text);
+    } else if (role === "user" && part.type === "image_url") {
+      const image = asObject(part.image_url);
+      const url = typeof image?.url === "string" ? image.url : typeof part.image_url === "string" ? part.image_url : null;
+      if (url) {
+        const inputImage: JsonObject = { type: "input_image", image_url: url };
+        const detail = image?.detail ?? part.detail;
+        if (detail === "auto" || detail === "low" || detail === "high" || detail === "original") inputImage.detail = detail;
+        result.push(inputImage);
+      }
+    } else if (role === "user" && part.type === "input_audio") {
+      const audio = asObject(part.input_audio);
+      const audioUrl = typeof part.audio_url === "string" ? part.audio_url
+        : typeof audio?.audio_url === "string" ? audio.audio_url
+          : typeof audio?.data === "string" ? audioDataUrl(audio.data, audio.format) : null;
+      if (audioUrl) result.push({ type: "input_audio", audio_url: audioUrl });
+    }
+  }
+  return result;
+}
+
+function contentText(raw: unknown): string {
+  if (typeof raw === "string") return raw;
+  if (!Array.isArray(raw)) return "";
+  return raw.map((value) => {
+    const item = asObject(value);
+    return typeof item?.text === "string" ? item.text : "";
+  }).join("");
+}
+
+function asObject(value: unknown): JsonObject | null {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : null;
+}
+
+function firstNonEmptyString(...values: unknown[]): string | null {
+  for (const value of values) if (typeof value === "string" && value.trim()) return value.trim();
+  return null;
+}
+
+function clientIdentity(raw: unknown): string | null {
+  const metadata = asObject(raw);
+  return firstNonEmptyString(
+    metadata?.session_id,
+    metadata?.thread_id,
+    metadata?.conversation_id,
+    metadata?.["x-codex-window-id"],
+  );
+}
+
+function normalizeClientMetadata(raw: unknown): JsonObject {
+  const metadata = asObject(raw);
+  if (!metadata) throw new AppError("client_metadata must be an object", 400, "invalid_request_error");
+  const output: JsonObject = {};
+  for (const [key, value] of Object.entries(metadata)) {
+    if (typeof value !== "string") throw new AppError(`client_metadata.${key} must be a string`, 400, "invalid_request_error");
+    output[key] = value;
+  }
+  const asciiJson = JSON.stringify(output).replace(/[\u007f-\uffff]/g, (character) => `\\u${character.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  if (Buffer.byteLength(asciiJson) > MAX_CLIENT_METADATA_HEADER_BYTES) {
+    throw new AppError("client_metadata is too large", 400, "invalid_request_error");
+  }
+  return output;
+}
+
+function derivedPromptCacheKey(installationId: string, model: string, input: unknown): string {
+  const firstUser = Array.isArray(input)
+    ? input.find((value) => asObject(value)?.role === "user")
+    : null;
+  return createHash("sha256")
+    .update(JSON.stringify({ installationId, model, firstUser }))
+    .digest("hex");
+}
+
+function normalizeCacheKey(value: string): string {
+  return value.length <= 256 && /^[\x20-\x7e]+$/.test(value)
+    ? value
+    : createHash("sha256").update(value).digest("hex");
+}
+
+function normalizePromptCaching(raw: JsonObject, out: JsonObject, upstreamModel: string): void {
+  const supportsBreakpoints = modelSupportsPromptCacheBreakpoints(upstreamModel);
+  if (raw.prompt_cache_options !== undefined) {
+    const options = asObject(raw.prompt_cache_options);
+    if (!options) throw new AppError("prompt_cache_options must be an object", 400, "invalid_request_error");
+    if (!supportsBreakpoints) {
+      throw new AppError(`prompt_cache_options is not supported by ${upstreamModel}`, 400, "invalid_request_error");
+    }
+    for (const key of Object.keys(options)) {
+      if (key !== "mode" && key !== "ttl") throw new AppError(`unsupported prompt_cache_options field: ${key}`, 400, "invalid_request_error");
+    }
+    if (options.mode !== undefined && options.mode !== "implicit" && options.mode !== "explicit") {
+      throw new AppError(`unsupported prompt cache mode: ${String(options.mode)}`, 400, "invalid_request_error");
+    }
+    if (options.ttl !== undefined && options.ttl !== "30m") {
+      throw new AppError(`unsupported prompt cache ttl: ${String(options.ttl)}`, 400, "invalid_request_error");
+    }
+    out.prompt_cache_options = structuredClone(options);
+  }
+  if (raw.prompt_cache_retention !== undefined) {
+    if (supportsBreakpoints) {
+      throw new AppError(`prompt_cache_retention is deprecated for ${upstreamModel}; use prompt_cache_options`, 400, "invalid_request_error");
+    }
+    if (raw.prompt_cache_retention !== "24h" && raw.prompt_cache_retention !== "in_memory") {
+      throw new AppError(`unsupported prompt cache retention: ${String(raw.prompt_cache_retention)}`, 400, "invalid_request_error");
+    }
+    if (/^gpt-5\.5(?:-|$)/.test(upstreamModel) && raw.prompt_cache_retention !== "24h") {
+      throw new AppError(`${upstreamModel} only supports 24h prompt cache retention`, 400, "invalid_request_error");
+    }
+    out.prompt_cache_retention = raw.prompt_cache_retention;
+  }
+  const breakpoints = promptCacheBreakpoints(out.input);
+  if (breakpoints.length > 0 && !supportsBreakpoints) {
+    throw new AppError(`prompt_cache_breakpoint is not supported by ${upstreamModel}`, 400, "invalid_request_error");
+  }
+  for (const breakpoint of breakpoints) {
+    const marker = asObject(breakpoint);
+    if (!marker || marker.mode !== "explicit" || Object.keys(marker).some((key) => key !== "mode")) {
+      throw new AppError('prompt_cache_breakpoint must be {"mode":"explicit"}', 400, "invalid_request_error");
+    }
+  }
+}
+
+function promptCacheBreakpoints(input: unknown): unknown[] {
+  if (!Array.isArray(input)) return [];
+  const result: unknown[] = [];
+  for (const value of input) {
+    const item = asObject(value);
+    if (!item || !Array.isArray(item.content)) continue;
+    for (const rawPart of item.content) {
+      const part = asObject(rawPart);
+      if (part && part.prompt_cache_breakpoint !== undefined) result.push(part.prompt_cache_breakpoint);
+    }
+  }
+  return result;
+}
+
+function modelSupportsPromptCacheBreakpoints(model: string): boolean {
+  const match = /^gpt-(\d+)\.(\d+)/.exec(model);
+  if (!match) return false;
+  const major = Number(match[1]);
+  const minor = Number(match[2]);
+  return major > 5 || (major === 5 && minor >= 6);
+}
+
+function normalizeInputCapabilities(input: unknown, model: PublishedModel | undefined, publicModel: string): void {
+  if (!model) return;
+  if (!model.inputModalities.includes("image") && hasInputPart(input, "input_image")) {
+    throw new AppError(`image input is not supported by ${publicModel}`, 400, "invalid_request_error");
+  }
+  if (!model.inputModalities.includes("audio") && hasInputPart(input, "input_audio")) {
+    throw new AppError(`audio input is not supported by ${publicModel}`, 400, "invalid_request_error");
+  }
+  if (model.supportsImageDetailOriginal || !Array.isArray(input)) return;
+  for (const value of input) {
+    const item = asObject(value);
+    for (const part of objectParts(item?.content)) {
+      if (part.type === "input_image" && part.detail === "original") delete part.detail;
+    }
+    for (const part of objectParts(item?.output)) {
+      if (part.type === "input_image" && part.detail === "original") part.detail = "high";
+    }
+  }
+}
+
+function hasInputPart(input: unknown, type: "input_image" | "input_audio"): boolean {
+  if (!Array.isArray(input)) return false;
+  return input.some((value) => {
+    const item = asObject(value);
+    return [...objectParts(item?.content), ...objectParts(item?.output)].some((part) => part.type === type);
+  });
+}
+
+function objectParts(value: unknown): JsonObject[] {
+  return Array.isArray(value) ? value.map(asObject).filter((part): part is JsonObject => !!part) : [];
+}
+
+function normalizeTextControls(out: JsonObject, model: PublishedModel | undefined, publicModel: string): void {
+  const existing = out.text;
+  const text = existing === undefined ? {} : asObject(existing);
+  if (!text) throw new AppError("text must be an object", 400, "invalid_request_error");
+  const verbosity = text.verbosity;
+  if (verbosity !== undefined && verbosity !== "low" && verbosity !== "medium" && verbosity !== "high") {
+    throw new AppError(`unsupported text verbosity: ${String(verbosity)}`, 400, "invalid_request_error");
+  }
+  if (verbosity !== undefined && model && !model.supportVerbosity) {
+    throw new AppError(`text verbosity is not supported by ${publicModel}`, 400, "invalid_request_error");
+  }
+  if (verbosity === undefined && model?.supportVerbosity && model.defaultVerbosity) text.verbosity = model.defaultVerbosity;
+  if (Object.keys(text).length > 0) out.text = text;
+  else delete out.text;
+}
+
+function applyResponsesLite(out: JsonObject, tools: JsonObject[]): void {
+  const input = Array.isArray(out.input) ? out.input : [];
+  const prefix: JsonObject[] = [{ type: "additional_tools", role: "developer", tools: structuredClone(tools) }];
+  if (typeof out.instructions === "string" && out.instructions) {
+    prefix.push({
+      type: "message",
+      role: "developer",
+      content: [{ type: "input_text", text: out.instructions }],
+    });
+  }
+  out.input = [...prefix, ...input];
+  delete out.instructions;
+  delete out.tools;
+  if (out.tool_choice === undefined) out.tool_choice = "auto";
+  out.parallel_tool_calls = false;
+}
+
+function responseItems(message: JsonObject): JsonObject[] {
+  return Array.isArray(message.response_items)
+    ? message.response_items.map(asObject).filter((item): item is JsonObject => !!item).map((item) => structuredClone(item))
+    : [];
+}
+
+function stringOrJson(value: unknown): string {
+  return typeof value === "string" ? value : JSON.stringify(value ?? {});
+}
+
+function parseJsonOrString(value: string): unknown {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return value;
+  }
+}
+
+function toolSearchTools(value: unknown): unknown[] {
+  const text = contentText(value);
+  const parsed = parseJsonOrString(text);
+  if (Array.isArray(parsed)) return parsed;
+  const object = asObject(parsed);
+  return Array.isArray(object?.tools) ? object.tools : [];
+}
+
+function toolOutput(value: unknown): unknown {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return JSON.stringify(value ?? "");
+  return value.map(toolOutputPart);
+}
+
+function toolOutputPart(value: unknown): JsonObject {
+  const part = asObject(value);
+  if (!part) return { type: "input_text", text: typeof value === "string" ? value : JSON.stringify(value) };
+  const metadata = asObject(part._meta);
+  if ((part.type === "text" || part.type === "input_text" || part.type === "output_text") && typeof part.text === "string") {
+    return metadata?.["codex/encryptedContent"] === true
+      ? { type: "encrypted_content", encrypted_content: part.text }
+      : { type: "input_text", text: part.text };
+  }
+  if ((part.type === "image_url" || part.type === "input_image") && (part.image_url !== undefined || part.url !== undefined)) {
+    const image = asObject(part.image_url);
+    const imageUrl = typeof image?.url === "string" ? image.url
+      : typeof part.image_url === "string" ? part.image_url
+        : typeof part.url === "string" ? part.url : null;
+    if (imageUrl) {
+      const output: JsonObject = { type: "input_image", image_url: imageUrl };
+      const detail = image?.detail ?? part.detail;
+      output.detail = detail === "auto" || detail === "low" || detail === "high" || detail === "original" ? detail : "high";
+      return output;
+    }
+  }
+  if (part.type === "image" && typeof part.data === "string") {
+    const output: JsonObject = { type: "input_image", image_url: mediaDataUrl(part.data, part.mimeType ?? part.mime_type) };
+    const detail = metadata?.["codex/imageDetail"];
+    output.detail = detail === "auto" || detail === "low" || detail === "high" || detail === "original" ? detail : "high";
+    return output;
+  }
+  if (part.type === "input_audio") {
+    const audio = asObject(part.input_audio);
+    const audioUrl = typeof part.audio_url === "string" ? part.audio_url
+      : typeof audio?.audio_url === "string" ? audio.audio_url
+        : typeof audio?.data === "string" ? audioDataUrl(audio.data, audio.format) : null;
+    if (audioUrl) return { type: "input_audio", audio_url: audioUrl };
+  }
+  if (part.type === "audio" && typeof part.data === "string") {
+    return { type: "input_audio", audio_url: mediaDataUrl(part.data, part.mimeType ?? part.mime_type) };
+  }
+  if (part.type === "encrypted_content" && typeof part.encrypted_content === "string") {
+    return { type: "encrypted_content", encrypted_content: part.encrypted_content };
+  }
+  return { type: "input_text", text: JSON.stringify(value) };
+}
+
+function audioDataUrl(data: string, format: unknown): string {
+  if (data.startsWith("data:")) return data;
+  const mime = format === "wav" ? "audio/wav" : format === "mp3" ? "audio/mpeg" : "application/octet-stream";
+  return `data:${mime};base64,${data}`;
+}
+
+function mediaDataUrl(data: string, rawMime: unknown): string {
+  if (data.startsWith("data:")) return data;
+  const mime = typeof rawMime === "string" && /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(rawMime)
+    ? rawMime : "application/octet-stream";
+  return `data:${mime};base64,${data}`;
+}
+
+function qualifyToolName(namespace: string, name: string): string {
+  if (name.startsWith(namespace)) return name;
+  return namespace.endsWith("__") ? `${namespace}${name}` : `${namespace}__${name}`;
+}

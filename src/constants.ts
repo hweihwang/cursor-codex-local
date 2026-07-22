@@ -1,0 +1,23 @@
+import { homedir, userInfo } from "node:os";
+import { join } from "node:path";
+
+export const APP_NAME = "cursor-codex-local";
+export const APP_VERSION = "0.1.1";
+export const APP_DIR = join(homedir(), ".cursor-codex-local");
+export const RUNTIME_PATH = join(APP_DIR, "runtime.json");
+export const MODE_PATH = join(APP_DIR, "mode");
+export const INSTALLATION_ID_PATH = join(APP_DIR, "installation-id");
+export const PROCESS_LOCK_PATH = join(APP_DIR, "run.lock");
+export const CODEX_AUTH_PATH = join(homedir(), ".codex", "auth.json");
+export const CODEX_MODELS_CACHE_PATH = join(homedir(), ".codex", "models_cache.json");
+export const KEYCHAIN_SERVICE = "CURSOR_CODEX_LOCAL_PROXY_KEY";
+export const KEYCHAIN_ACCOUNT = userInfo().username;
+export const CODEX_RESPONSES_URL = "https://chatgpt.com/backend-api/codex/responses";
+export const CODEX_OAUTH_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
+export const CODEX_OAUTH_REFRESH_URL = "https://auth.openai.com/oauth/token";
+export const MAX_REQUEST_BYTES = 10 * 1024 * 1024;
+export const HEARTBEAT_INTERVAL_MS = 2_000;
+export const HEARTBEAT_STALE_MS = 8_000;
+export const UPSTREAM_HEADERS_TIMEOUT_MS = 30_000;
+export const UPSTREAM_FIRST_EVENT_TIMEOUT_MS = 60_000;
+export const UPSTREAM_IDLE_EVENT_TIMEOUT_MS = 240_000;
