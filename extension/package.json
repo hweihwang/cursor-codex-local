@@ -5,6 +5,7 @@
   "version": "0.1.1",
   "publisher": "cursor-codex-local",
   "license": "MIT",
+  "os": ["darwin"],
   "engines": {
     "vscode": "^1.90.0"
   },

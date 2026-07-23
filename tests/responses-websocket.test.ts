@@ -40,6 +40,7 @@ describe("Responses websocket transport", () => {
   test("reuses a conversation when upstream output contains response-only metadata", async () => {
     const sockets: FakeSocket[] = [];
     const turnStates: string[] = [];
+    const rateLimits: any[] = [];
     const turns = [
       { id: "resp_1", text: "first" },
       { id: "resp_2", text: "second" },
@@ -47,7 +48,11 @@ describe("Responses websocket transport", () => {
     const factory: WebSocketFactory = () => {
       const socket = new FakeSocket((current) => {
         const turn = turns[current.sent.length - 1]!;
-        current.emit({ type: "response.metadata", headers: { "x-codex-turn-state": "sticky" } });
+        current.emit({
+          type: "codex.rate_limits",
+          rate_limits: { primary: { used_percent: 12.5, window_minutes: 300, reset_at: 1_800_000_000 } },
+        });
+        current.emit({ type: "codex.response.metadata", headers: { "x-codex-turn-state": "sticky" } });
         current.emit({
           type: "response.output_item.done",
           item: {
@@ -69,9 +74,10 @@ describe("Responses websocket transport", () => {
       headers: { authorization: "Bearer token" },
       authKey: "account\0token",
       turnState: null,
-      useResponsesLite: true,
+      sendResponsesLiteHeader: true,
       signal: undefined,
       onTurnState: (value: string) => { turnStates.push(value); },
+      onRateLimits: (value: unknown) => { rateLimits.push(value); },
     };
     const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
     const assistant = { type: "message", role: "assistant", content: [{ type: "output_text", text: "first" }] };
@@ -102,6 +108,97 @@ describe("Responses websocket transport", () => {
       { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
     ]);
     expect(turnStates).toEqual(["sticky", "sticky"]);
+    expect(rateLimits).toHaveLength(2);
+    expect(rateLimits[0].primary).toEqual({ usedPercent: 12.5, windowMinutes: 300, resetsAt: 1_800_000_000 });
+  });
+
+  test("parses quota from websocket metadata headers case-insensitively", async () => {
+    const rateLimits: any[] = [];
+    const factory: WebSocketFactory = () => new FakeSocket((socket) => {
+      socket.emit({
+        type: "response.metadata",
+        headers: {
+          "X-Codex-Primary-Used-Percent": "45.5",
+          "x-codex-primary-window-minutes": "300",
+          "x-codex-primary-reset-at": "1800000000",
+        },
+      });
+      socket.emit({
+        type: "codex.response.metadata",
+        headers: { "x-codex-primary-used-percent": "Infinity" },
+      });
+      socket.emit({ type: "response.completed", response: { id: "resp_1", status: "completed" } });
+    });
+    const pool = new ResponsesWebSocketPool("wss://example.test/responses", factory);
+    const response = await pool.start({
+      key: "conversation",
+      body: { model: "gpt-test", stream: true, input: [] },
+      headers: { authorization: "Bearer token" },
+      authKey: "account\0token",
+      turnState: null,
+      sendResponsesLiteHeader: false,
+      signal: undefined,
+      onTurnState: undefined,
+      onRateLimits: (value) => { rateLimits.push(value); },
+    });
+    await response!.text();
+    expect(rateLimits).toHaveLength(1);
+    expect(rateLimits[0].primary).toEqual({ usedPercent: 45.5, windowMinutes: 300, resetsAt: 1_800_000_000 });
+  });
+
+  test("keeps processing a terminal frame when observers throw", async () => {
+    const factory: WebSocketFactory = () => new FakeSocket((socket) => {
+      socket.emit({
+        type: "codex.rate_limits",
+        rate_limits: { primary: { used_percent: 10 } },
+      });
+      socket.emit({ type: "codex.response.metadata", headers: { "x-codex-turn-state": "sticky" } });
+      socket.emit({ type: "response.completed", response: { id: "resp_1", status: "completed" } });
+    });
+    const pool = new ResponsesWebSocketPool("wss://example.test/responses", factory);
+    const response = await pool.start({
+      key: "conversation",
+      body: { model: "gpt-test", stream: true, input: [] },
+      headers: { authorization: "Bearer token" },
+      authKey: "account\0token",
+      turnState: null,
+      sendResponsesLiteHeader: false,
+      signal: undefined,
+      onTurnState: () => { throw new Error("turn observer failed"); },
+      onRateLimits: () => { throw new Error("quota observer failed"); },
+    });
+    expect(response).not.toBeNull();
+    expect(await response!.text()).toContain("response.completed");
+  });
+
+  test("does not continue from an outputless completed response", async () => {
+    const sockets: FakeSocket[] = [];
+    const factory: WebSocketFactory = () => {
+      const socket = new FakeSocket((current) => {
+        current.emit({ type: "response.completed", response: { id: `resp_${sockets.length}`, status: "completed", output: [] } });
+      });
+      sockets.push(socket);
+      return socket;
+    };
+    const pool = new ResponsesWebSocketPool("wss://example.test/responses", factory);
+    const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
+    const request = {
+      key: "conversation",
+      body: { model: "gpt-test", stream: true, input: [user] },
+      headers: { authorization: "Bearer token" },
+      authKey: "account\0token",
+      turnState: null,
+      sendResponsesLiteHeader: false,
+      signal: undefined,
+      onTurnState: undefined,
+    };
+    await (await pool.start(request))!.text();
+    await (await pool.start(request))!.text();
+    expect(sockets).toHaveLength(2);
+    expect(sockets[0]!.readyState).toBe(3);
+    expect(sockets[1]!.sent[0]!.previous_response_id).toBeUndefined();
+    expect(sockets[1]!.sent[0]!.input).toEqual([user]);
+    pool.close();
   });
 
   test("rotates an idle websocket before the upstream absolute lifetime", async () => {
@@ -110,6 +207,10 @@ describe("Responses websocket transport", () => {
     const factory: WebSocketFactory = () => {
       const socketIndex = sockets.length;
       const socket = new FakeSocket((current) => {
+        current.emit({
+          type: "response.output_item.done",
+          item: { id: `msg_${socketIndex}_${current.sent.length}`, type: "message", role: "assistant", content: [{ type: "output_text", text: "first" }] },
+        });
         current.emit({ type: "response.completed", response: { id: `resp_${socketIndex}`, status: "completed" } });
       });
       sockets.push(socket);
@@ -121,7 +222,7 @@ describe("Responses websocket transport", () => {
       headers: { authorization: "Bearer token" },
       authKey: "account\0token",
       turnState: null,
-      useResponsesLite: false,
+      sendResponsesLiteHeader: false,
       signal: undefined,
       onTurnState: undefined,
     };
@@ -161,7 +262,7 @@ describe("Responses websocket transport", () => {
       headers: { authorization: "Bearer token" },
       authKey: "account\0token",
       turnState: null,
-      useResponsesLite: false,
+      sendResponsesLiteHeader: false,
       signal: undefined,
       onTurnState: undefined,
     };
@@ -176,6 +277,10 @@ describe("Responses websocket transport", () => {
     let open = true;
     const factory: WebSocketFactory = () => {
       const socket = new FakeSocket((current) => {
+        current.emit({
+          type: "response.output_item.done",
+          item: { id: "msg", type: "message", role: "assistant", content: [{ type: "output_text", text: "ok" }] },
+        });
         current.emit({ type: "response.completed", response: { id: "resp", status: "completed" } });
       }, open);
       sockets.push(socket);
@@ -187,7 +292,7 @@ describe("Responses websocket transport", () => {
       headers: { authorization: "Bearer token" },
       authKey: "account\0token",
       turnState: null,
-      useResponsesLite: false,
+      sendResponsesLiteHeader: false,
       signal: undefined,
       onTurnState: undefined,
     };
@@ -225,7 +330,7 @@ describe("Responses websocket transport", () => {
       headers: { authorization: "Bearer token" },
       authKey: "account\0token",
       turnState: null,
-      useResponsesLite: false,
+      sendResponsesLiteHeader: false,
       signal: undefined,
       onTurnState: undefined,
     };
@@ -321,7 +426,7 @@ describe("Responses websocket transport", () => {
       transport: "websocket",
       cacheMode: "key-only",
       cacheFallback: true,
-      responsesLite: false,
+      responsesLiteHeader: false,
       turnStateReused: false,
     }]);
 
@@ -373,7 +478,7 @@ describe("Responses websocket transport", () => {
       headers: { authorization: "Bearer token" },
       authKey: "account\0token",
       turnState: null,
-      useResponsesLite: false,
+      sendResponsesLiteHeader: false,
       signal: undefined,
       onTurnState: undefined,
     };

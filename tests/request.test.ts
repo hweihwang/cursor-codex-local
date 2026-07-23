@@ -228,6 +228,36 @@ describe("request normalization", () => {
     }, options)).toThrow("unsupported tool type: computer");
   });
 
+  test("tells Codex how to use Cursor terminal notifications without weakening the schema", () => {
+    const parameters = {
+      type: "object",
+      properties: {
+        command: { type: "string" },
+        notify_on_output: {
+          type: "object",
+          properties: { pattern: { type: "string" } },
+          required: ["pattern"],
+        },
+      },
+      required: ["command"],
+    };
+    const result = normalizeRequest({
+      input: [{ role: "user", content: "check" }],
+      tools: [{
+        type: "function",
+        function: {
+          name: "run_terminal_command_v2",
+          description: "Run a command.",
+          parameters,
+        },
+      }],
+    }, options);
+    const tool = (result.upstream.tools as any[])[0];
+    expect(tool.parameters).toEqual(parameters);
+    expect(tool.description).toContain("omit it unless needed");
+    expect(tool.description).toContain("RE2-compatible");
+  });
+
   test("injects native web search once for supporting models and respects tool_choice none", () => {
     const searchModel: PublishedModel = {
       ...models[0]!,
@@ -250,8 +280,19 @@ describe("request normalization", () => {
       input: [{ role: "user", content: "do not search" }],
       tool_choice: "none",
     }, { ...options, defaultReasoningEffort: null, models: [searchModel] });
-    expect(disabled.upstream.tool_choice).toBe("none");
-    expect(disabled.sendResponsesLiteHeader).toBeFalse();
+    expect(disabled.upstream.tools).toBeUndefined();
+    expect(disabled.upstream.tool_choice).toBe("auto");
+    expect(disabled.injectedWebSearch).toBeFalse();
+    expect(disabled.sendResponsesLiteHeader).toBeTrue();
+
+    const explicitlyEmpty = normalizeRequest({
+      model: searchModel.publicId,
+      input: [{ role: "user", content: "no tools" }],
+      tools: [],
+    }, { ...options, defaultReasoningEffort: null, models: [searchModel] });
+    expect(explicitlyEmpty.upstream.tools).toBeUndefined();
+    expect(explicitlyEmpty.injectedWebSearch).toBeFalse();
+    expect(explicitlyEmpty.sendResponsesLiteHeader).toBeTrue();
 
     const declared = normalizeRequest({
       model: searchModel.publicId,
@@ -262,6 +303,33 @@ describe("request normalization", () => {
       { type: "web_search", search_context_size: "high" },
     ]);
     expect(((declared.upstream.input as any[])[0].tools as any[])).toEqual([]);
+
+    const killed = normalizeRequest({
+      model: searchModel.publicId,
+      input: [{ role: "user", content: "search" }],
+    }, {
+      ...options,
+      defaultReasoningEffort: null,
+      models: [searchModel],
+      injectNativeWebSearch: false,
+    });
+    expect(killed.injectedWebSearch).toBeFalse();
+    expect(killed.upstream.tools).toBeUndefined();
+    expect(killed.sendResponsesLiteHeader).toBeTrue();
+
+    const declaredWhileKilled = normalizeRequest({
+      model: searchModel.publicId,
+      input: [{ role: "user", content: "search" }],
+      tools: [{ type: "web_search", search_context_size: "low" }],
+    }, {
+      ...options,
+      defaultReasoningEffort: null,
+      models: [searchModel],
+      injectNativeWebSearch: false,
+    });
+    expect(declaredWhileKilled.injectedWebSearch).toBeFalse();
+    expect(declaredWhileKilled.upstream.tools).toEqual([{ type: "web_search", search_context_size: "low" }]);
+    expect(declaredWhileKilled.sendResponsesLiteHeader).toBeFalse();
   });
 
   test("forwards supported stream and prompt-cache controls without Chat-only usage", () => {

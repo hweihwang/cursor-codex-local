@@ -69,7 +69,7 @@ describe("Codex upstream", () => {
       promptCacheKey: "conversation",
       installationId: "installation",
       turnState: "sticky-1",
-      useResponsesLite: true,
+      sendResponsesLiteHeader: true,
       attestation: "host-issued-attestation",
     });
     const headers = new Headers(request?.headers);
@@ -104,18 +104,94 @@ describe("Codex upstream", () => {
   });
 
   test("preserves retry guidance when transient HTTP retries are exhausted", async () => {
+    const observed: any[] = [];
     const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
     const upstream = new CodexUpstream(auth, {
       maxRetries: 0,
-      fetchFn: async () => new Response("limited", { status: 429, headers: { "retry-after": "3" } }),
+      fetchFn: async () => new Response("limited", {
+        status: 429,
+        headers: {
+          "retry-after": "3",
+          "x-codex-primary-used-percent": "94",
+          "x-codex-primary-reset-at": String(Math.floor(Date.now() / 1_000) + 3_600),
+        },
+      }),
+    });
+    try {
+      await upstream.start({
+        body: { input: [] },
+        promptCacheKey: "conversation",
+        installationId: "installation",
+        onRateLimits: (value) => observed.push(value),
+      });
+      throw new Error("expected rate limit");
+    } catch (error) {
+      expect((error as any).status).toBe(429);
+      expect((error as any).retryAfterMs).toBe(3_000);
+      expect((error as Error).message).toContain("primary limit 94% used, resets ");
+    }
+    expect(observed).toHaveLength(1);
+    expect(observed[0].primary.usedPercent).toBe(94);
+  });
+
+  test("does not attach a previous request's quota to a headerless 429", async () => {
+    let calls = 0;
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, {
+      maxRetries: 0,
+      fetchFn: async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response("ok", { status: 200, headers: { "x-codex-primary-used-percent": "83" } })
+          : new Response("limited", { status: 429 });
+      },
+    });
+    await upstream.start({ body: { input: [] }, promptCacheKey: "first", installationId: "installation" });
+    try {
+      await upstream.start({ body: { input: [] }, promptCacheKey: "second", installationId: "installation" });
+      throw new Error("expected rate limit");
+    } catch (error) {
+      expect((error as any).status).toBe(429);
+      expect((error as Error).message).not.toContain("83% used");
+    }
+  });
+
+  test("does not attach a retry attempt's quota to a later headerless 429", async () => {
+    let calls = 0;
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, {
+      maxRetries: 1,
+      sleepFn: async () => {},
+      fetchFn: async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response("busy", { status: 503, headers: { "x-codex-primary-used-percent": "83" } })
+          : new Response("limited", { status: 429 });
+      },
     });
     try {
       await upstream.start({ body: { input: [] }, promptCacheKey: "conversation", installationId: "installation" });
       throw new Error("expected rate limit");
     } catch (error) {
       expect((error as any).status).toBe(429);
-      expect((error as any).retryAfterMs).toBe(3_000);
+      expect((error as Error).message).not.toContain("83% used");
     }
+  });
+
+  test("isolates throwing diagnostics and quota observers", async () => {
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, async () => new Response("ok", {
+      status: 200,
+      headers: { "x-codex-primary-used-percent": "12" },
+    }));
+    const response = await upstream.start({
+      body: { input: [] },
+      promptCacheKey: "conversation",
+      installationId: "installation",
+      onRateLimits: () => { throw new Error("quota observer failed"); },
+      onDiagnostics: () => { throw new Error("diagnostics observer failed"); },
+    });
+    expect(response.status).toBe(200);
   });
 
   test("preserves model-gating errors verbatim", async () => {
@@ -204,8 +280,8 @@ describe("Codex upstream", () => {
     expect(bodies.map((body) => !!body.prompt_cache_options)).toEqual([true, false, false]);
     expect(bodies.every((body) => body.prompt_cache_key === "conversation")).toBeTrue();
     expect(diagnostics).toEqual([
-      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLite: false, turnStateReused: false },
-      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLite: false, turnStateReused: false },
+      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLiteHeader: false, turnStateReused: false },
+      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLiteHeader: false, turnStateReused: false },
     ]);
   });
 

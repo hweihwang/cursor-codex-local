@@ -1,6 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { AppError } from "../src/errors.ts";
-import { ChatAccumulator } from "../src/protocol/response.ts";
+import { ChatAccumulator, repairCursorToolPayload } from "../src/protocol/response.ts";
 
 function deltas(chunks: Record<string, unknown>[]): Record<string, unknown>[] {
   return chunks.flatMap((chunk) => (chunk.choices as Record<string, unknown>[]).map((choice) => choice.delta as Record<string, unknown>));
@@ -56,6 +56,67 @@ describe("Responses to Chat stream mapping", () => {
     expect((deltas(chunks)[1]?.tool_calls as any)[0].id).toBe("late_call");
   });
 
+  test("buffers and removes invalid optional Cursor terminal notifications", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    const added = mapper.consume({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "function_call", id: "item_shell", call_id: "call_shell", name: "run_terminal_command_v2" },
+    });
+    expect(deltas(added).at(-1)).toEqual({
+      tool_calls: [{
+        index: 0,
+        id: "call_shell",
+        type: "function",
+        function: { name: "run_terminal_command_v2", arguments: "" },
+      }],
+    });
+    const payload = JSON.stringify({
+      command: "bun test",
+      notify_on_output: { pattern: "(?!)", reason: "failure" },
+    });
+    expect(mapper.consume({
+      type: "response.function_call_arguments.delta",
+      output_index: 0,
+      item_id: "item_shell",
+      delta: payload,
+    })).toEqual([]);
+    const done = mapper.consume({
+      type: "response.function_call_arguments.done",
+      output_index: 0,
+      item_id: "item_shell",
+      arguments: payload,
+    });
+    expect(deltas(done).at(-1)).toEqual({
+      tool_calls: [{ index: 0, function: { arguments: '{"command":"bun test"}' } }],
+    });
+    mapper.consume({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: {
+        type: "function_call",
+        id: "item_shell",
+        call_id: "call_shell",
+        name: "run_terminal_command_v2",
+        arguments: payload,
+      },
+    });
+    mapper.consume({ type: "response.completed", response: { status: "completed", output: [] } });
+    const message = (mapper.toCompletion().choices as any)[0].message;
+    expect(message.tool_calls[0].function.arguments).toBe('{"command":"bun test"}');
+    expect(message.response_items[0].arguments).toBe('{"command":"bun test"}');
+  });
+
+  test("preserves valid Cursor terminal notifications and malformed non-terminal payloads", () => {
+    const valid = '{"command":"bun test","notify_on_output":{"pattern":"(^|\\\\n)(fail|error)","reason":"failure"}}';
+    expect(repairCursorToolPayload("run_terminal_command_v2", valid)).toBe(valid);
+    expect(repairCursorToolPayload(
+      "run_terminal_command_v2",
+      '{"command":"bun test","notify_on_output":{"pattern":"","reason":""}}',
+    )).toBe('{"command":"bun test"}');
+    expect(repairCursorToolPayload("read_file", "{not-json")).toBe("{not-json");
+  });
+
   test("reconstructs empty completed output from prior done items", () => {
     const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
     mapper.consume({ type: "response.output_item.done", item: { type: "message", id: "msg", content: [{ type: "output_text", text: "kept" }] } });
@@ -80,6 +141,19 @@ describe("Responses to Chat stream mapping", () => {
     const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
     mapper.consume({ type: "response.output_text.delta", item_id: "msg", delta: "partial" });
     expect(() => mapper.assertTerminal()).toThrow("before a terminal response event");
+  });
+
+  test("rejects an outputless terminal response as retryable", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    mapper.consume({ type: "response.completed", response: { status: "completed", output: [] } });
+    try {
+      mapper.assertTerminal();
+      throw new Error("expected failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).code).toBe("empty_response");
+      expect((error as AppError).retryable).toBeTrue();
+    }
   });
 
   test("maps terminal failures to errors", () => {
@@ -315,6 +389,7 @@ describe("Responses to Chat stream mapping", () => {
       type: "response.completed",
       response: {
         status: "completed",
+        output: [{ type: "message", id: "msg", role: "assistant", content: [{ type: "output_text", text: "done" }] }],
         usage: {
           input_tokens: 100,
           output_tokens: 30,

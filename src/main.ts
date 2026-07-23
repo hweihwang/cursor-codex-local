@@ -1,7 +1,10 @@
 #!/usr/bin/env bun
 import { randomUUID } from "node:crypto";
 import { CodexAuth } from "./auth/codex-auth.ts";
+import { BUILD_ID } from "./build-id.ts";
 import { copyProxyKey, findCloudflared, printModels, runSetup, setMode } from "./commands.ts";
+import { APP_VERSION } from "./constants.ts";
+import { CursorApiModeFallback } from "./cursor-api-mode.ts";
 import { acquireProcessLock } from "./process-lock.ts";
 import { installationId } from "./installation.ts";
 import { Logger } from "./log.ts";
@@ -9,11 +12,9 @@ import { loadModels, modelVariants } from "./models.ts";
 import { RuntimeHeartbeat } from "./runtime.ts";
 import { ProxyKeyStore } from "./security/keychain.ts";
 import { startServer } from "./server.ts";
-import { QuickTunnel, TunnelSupervisor, waitForQuickTunnelBoundary, type StartedTunnel } from "./tunnel.ts";
+import { connectTunnelWithRetry, QuickTunnel, TunnelSupervisor, waitForQuickTunnelBoundary, type StartedTunnel } from "./tunnel.ts";
 import { isReasoningEffort, type AppConfig, type ReasoningEffort } from "./types.ts";
 import { CodexUpstream } from "./upstream.ts";
-
-const QUICK_TUNNEL_ATTEMPTS = 3;
 
 async function main(args: string[]): Promise<void> {
   const command = args[0];
@@ -21,6 +22,7 @@ async function main(args: string[]): Promise<void> {
   if (command === "key" && args[1] === "copy") return copyProxyKey();
   if (command === "models") return printModels();
   if (command === "mode" && (args[1] === "local" || args[1] === "builtins")) return setMode(args[1]);
+  if (command === "version") return printVersion(args.slice(1));
   if (command === "help" || command === "--help" || command === "-h") return printHelp();
   if (command && !command.startsWith("-")) throw new Error(`unknown command: ${command}`);
   await run(parseConfig(args));
@@ -28,7 +30,7 @@ async function main(args: string[]): Promise<void> {
 
 function parseConfig(args: string[]): AppConfig {
   const valueFlags = new Set(["--port", "--model", "--effort", "--tunnel-id", "--tunnel-url"]);
-  const booleanFlags = new Set(["--no-tunnel", "--verbose"]);
+  const booleanFlags = new Set(["--no-tunnel", "--no-web-search", "--verbose"]);
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
     if (booleanFlags.has(argument)) continue;
@@ -61,6 +63,7 @@ function parseConfig(args: string[]): AppConfig {
     tunnelUrl,
     defaultModel: value("--model") ?? "",
     defaultReasoningEffort: effort ?? null,
+    nativeWebSearch: !args.includes("--no-web-search"),
     verbose: args.includes("--verbose"),
   };
 }
@@ -71,8 +74,10 @@ async function run(config: AppConfig): Promise<void> {
   const logger = new Logger(config.verbose);
   let server: ReturnType<typeof Bun.serve> | null = null;
   let heartbeat: RuntimeHeartbeat | null = null;
+  let cursorApiMode: CursorApiModeFallback | null = null;
   let tunnel: TunnelSupervisor | null = null;
   let upstream: CodexUpstream | null = null;
+  const shutdown = shutdownSignal();
   try {
     const [authSnapshot, keyResult, id, models] = await Promise.all([
       new CodexAuth().snapshot(),
@@ -85,27 +90,42 @@ async function run(config: AppConfig): Promise<void> {
     const instanceNonce = randomUUID();
     const auth = new CodexAuth();
     upstream = new CodexUpstream(auth);
+    cursorApiMode = new CursorApiModeFallback({
+      onWarning: (message) => logger.warn(message),
+    });
     server = startServer({
       config,
+      buildId: BUILD_ID,
       proxyKey: keyResult.key,
       installationId: id,
       instanceNonce,
       models,
       upstream,
       logger,
+      onRateLimits: (snapshot) => {
+        if (heartbeat) void heartbeat.rateLimit(snapshot).catch(() => logger.warn("could not persist Codex rate limits"));
+      },
+      onResponse: (snapshot) => {
+        if (heartbeat) void heartbeat.response(snapshot).catch(() => logger.warn("could not persist Codex response telemetry"));
+      },
     });
     const port = server.port;
     if (typeof port !== "number") throw new Error("local proxy did not bind a TCP port");
-    heartbeat = new RuntimeHeartbeat(port);
+    heartbeat = new RuntimeHeartbeat(port, {
+      onBuildMismatch: (running, available) => {
+        logger.warn(`build ${running.slice(0, 12)} replaced by ${available.slice(0, 12)}; restarting`);
+        shutdown.request();
+      },
+    });
     await heartbeat.start();
+    if (shutdown.signal.aborted) return;
     await verifyLocalBoundary(port, keyResult.key, instanceNonce);
+    if (shutdown.signal.aborted) return;
 
     let baseUrl = `http://127.0.0.1:${port}/v1`;
     if (config.tunnel) {
       const cloudflared = await findCloudflared();
       if (!cloudflared) throw new Error("cloudflared was not found; install it with `brew install cloudflared`");
-      let tunnelOrigin: string | null = null;
-      let initialTunnel: StartedTunnel | null = null;
       const startTunnel = async (signal?: AbortSignal): Promise<StartedTunnel> => {
         const started = config.tunnelId && config.tunnelUrl
           ? await QuickTunnel.startNamed(port, config.tunnelId, config.tunnelUrl, logger, cloudflared, signal)
@@ -115,7 +135,7 @@ async function run(config: AppConfig): Promise<void> {
           // immediate NXDOMAIN lookup, which some runtimes cache for the whole retry window.
           await waitForQuickTunnelBoundary(started.url, {
             expectedInstanceNonce: instanceNonce,
-            timeoutMs: 15_000,
+            timeoutMs: 60_000,
             initialDelayMs: 5_000,
             signal,
           });
@@ -125,59 +145,68 @@ async function run(config: AppConfig): Promise<void> {
           throw error;
         }
       };
-      for (let attempt = 1; attempt <= QUICK_TUNNEL_ATTEMPTS; attempt += 1) {
-        try {
-          if (!config.tunnelId && attempt > 1) await Bun.sleep((attempt - 1) * 15_000);
-          const started = await startTunnel();
-          tunnelOrigin = started.url;
-          initialTunnel = started;
-          break;
-        } catch (error) {
-          if (attempt === QUICK_TUNNEL_ATTEMPTS) throw error;
-          logger.warn(`Cloudflare tunnel was not reachable; retrying (${attempt}/${QUICK_TUNNEL_ATTEMPTS})`);
-        }
-      }
-      if (!tunnelOrigin || !initialTunnel) throw new Error("Cloudflare tunnel startup failed");
-      baseUrl = `${tunnelOrigin}/v1`;
+      const initialTunnel = await connectTunnelWithRetry({
+        connect: startTunnel,
+        signal: shutdown.signal,
+        onUnavailable: async (message) => {
+          logger.error(message);
+          await heartbeat?.error(message);
+        },
+      });
+      if (!initialTunnel) return;
+      baseUrl = `${initialTunnel.url}/v1`;
       tunnel = new TunnelSupervisor(initialTunnel, {
         restart: (signal) => startTunnel(signal),
         onUnavailable: async (message) => {
           logger.error(message);
           await heartbeat?.error(message);
+          await cursorApiMode?.setEndpoint(null);
         },
         onReady: async (url, previousUrl) => {
           if (url !== previousUrl) logger.warn(`quick-tunnel URL changed; Cursor must use ${url}/v1`);
           else logger.warn("Cloudflare tunnel connection restored");
           await heartbeat?.ready(url);
+          await cursorApiMode?.setEndpoint(`${url}/v1`);
         },
       });
     }
     await heartbeat.ready(config.tunnel ? baseUrl.slice(0, -3) : null);
+    await cursorApiMode.start(baseUrl);
     tunnel?.start();
     process.stdout.write(
       `Ready.\n` +
+      `Build: ${BUILD_ID}\n` +
       `OpenAI Base URL: ${baseUrl}\n` +
       `API key: stored in macOS Keychain (${keyResult.created ? "created" : "existing"}); copy with \`cursor-codex-local key copy\`\n` +
       `Models: ${modelVariants(models).map((variant) => variant.publicId).join(", ")}\n` +
       `Press Ctrl-C to stop.\n`,
     );
-    await waitForSignal();
+    await shutdown.promise;
   } catch (error) {
+    if (shutdown.signal.aborted) return;
     if (heartbeat) await heartbeat.error(error instanceof Error ? error.message : String(error)).catch(() => {});
+    await cursorApiMode?.setEndpoint(null);
     throw error;
   } finally {
     if (tunnel) await tunnel.stop();
+    if (cursorApiMode) await cursorApiMode.stop();
     server?.stop(true);
     upstream?.close();
     if (heartbeat) await heartbeat.stop();
     await releaseLock();
+    shutdown.dispose();
   }
 }
 
 async function verifyLocalBoundary(port: number, key: string, instanceNonce: string): Promise<void> {
   const health = await fetch(`http://127.0.0.1:${port}/health`);
   const healthBody = await health.json().catch(() => null) as Record<string, unknown> | null;
-  if (!health.ok || healthBody?.status !== "ok" || healthBody.instance_nonce !== instanceNonce) {
+  if (
+    !health.ok
+    || healthBody?.status !== "ok"
+    || healthBody.instance_nonce !== instanceNonce
+    || healthBody.build_id !== BUILD_ID
+  ) {
     throw new Error("local proxy health check reached the wrong process");
   }
   const rejected = await fetch(`http://127.0.0.1:${port}/v1/models`);
@@ -188,16 +217,44 @@ async function verifyLocalBoundary(port: number, key: string, instanceNonce: str
   if (!accepted.ok) throw new Error("local proxy rejected its configured key");
 }
 
-function waitForSignal(): Promise<void> {
-  return new Promise((resolve) => {
-    const done = () => resolve();
-    process.once("SIGINT", done);
-    process.once("SIGTERM", done);
-  });
+function shutdownSignal(): {
+  signal: AbortSignal;
+  promise: Promise<void>;
+  request: () => void;
+  dispose: () => void;
+} {
+  const controller = new AbortController();
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => { resolve = done; });
+  const request = () => {
+    if (controller.signal.aborted) return;
+    controller.abort(new Error("shutdown requested"));
+    resolve();
+  };
+  process.once("SIGINT", request);
+  process.once("SIGTERM", request);
+  return {
+    signal: controller.signal,
+    promise,
+    request,
+    dispose: () => {
+      process.removeListener("SIGINT", request);
+      process.removeListener("SIGTERM", request);
+    },
+  };
 }
 
 function printHelp(): void {
-  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <alias>\n  --effort <model-supported level>\n  --verbose\n`);
+  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  version [--json]\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --no-web-search\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <alias>\n  --effort <model-supported level>\n  --verbose\n`);
+}
+
+function printVersion(args: string[]): void {
+  if (args.some((argument) => argument !== "--json")) throw new Error("version accepts only --json");
+  if (args.includes("--json")) {
+    process.stdout.write(`${JSON.stringify({ version: APP_VERSION, buildId: BUILD_ID })}\n`);
+    return;
+  }
+  process.stdout.write(`cursor-codex-local ${APP_VERSION} (${BUILD_ID})\n`);
 }
 
 function tunnelOrigin(value: string): string {

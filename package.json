@@ -15,6 +15,7 @@
     "test:live": "bun run scripts/live-e2e.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun run scripts/build.ts",
+    "activate": "bun run scripts/activate.ts",
     "check": "bun test && tsc --noEmit && bun run build"
   },
   "devDependencies": {

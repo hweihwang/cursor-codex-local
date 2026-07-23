@@ -122,6 +122,14 @@ export class ConversationStateStore {
     entry.lastSeenAt = now;
   }
 
+  clearTurnState(scope: ConversationScope): void {
+    const entry = this.entries.get(scope.key);
+    if (!entry || entry.currentTurnId !== scope.turnId) return;
+    entry.turnState = null;
+    entry.turnStateCapturedAt = null;
+    entry.lastSeenAt = this.now();
+  }
+
   record(scope: ConversationScope, rawItems: readonly JsonObject[]): void {
     const entry = this.entries.get(scope.key);
     if (!entry) return;

@@ -56,12 +56,12 @@ export class Logger {
     transport: "http" | "websocket";
     cacheMode: string;
     cacheFallback: boolean;
-    responsesLite: boolean;
+    responsesLiteHeader: boolean;
     turnStateReused: boolean;
   }): void {
     if (!this.verboseEnabled) return;
     this.verbose(
-      `upstream transport=${diagnostics.transport} responses_lite=${diagnostics.responsesLite} cache=${safeLabel(diagnostics.cacheMode)}`
+      `upstream transport=${diagnostics.transport} responses_lite_header=${diagnostics.responsesLiteHeader} cache=${safeLabel(diagnostics.cacheMode)}`
       + ` cache_fallback=${diagnostics.cacheFallback} turn_state_reused=${diagnostics.turnStateReused}`,
     );
   }

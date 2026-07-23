@@ -2,6 +2,8 @@ import { AppError } from "../errors.ts";
 import type { JsonObject, Usage } from "../types.ts";
 import { IdentifierMap, qualifyToolName } from "./ids.ts";
 
+const CURSOR_TERMINAL_TOOL = "run_terminal_command_v2";
+
 interface ToolState {
   slot: number;
   aliases: Set<string>;
@@ -98,6 +100,14 @@ export class ChatAccumulator {
 
   assertTerminal(): void {
     if (!this.terminal) throw new AppError("upstream stream ended before a terminal response event", 502, "upstream_protocol_error", null, null, true);
+    if (
+      this.finishReason === "stop"
+      && this.responseItems().length === 0
+      && this.reasoningParts.length === 0
+      && this.annotations.length === 0
+    ) {
+      throw new AppError("upstream response contained no output", 502, "upstream_protocol_error", "empty_response", null, true);
+    }
   }
 
   toCompletion(): JsonObject {
@@ -242,6 +252,7 @@ export class ChatAccumulator {
     if (!delta) return [];
     const state = this.ensureTool(event);
     state.payload += delta;
+    if (this.shouldBufferToolPayload(state)) return [];
     if (!state.announced) return [];
     state.emittedLength += delta.length;
     return [this.chunk({ tool_calls: [{ index: state.slot, function: { arguments: delta } }] }, null)];
@@ -251,8 +262,9 @@ export class ChatAccumulator {
     const state = this.ensureTool(event);
     const full = stringValue(event.arguments) ?? stringValue(event.input) ?? "";
     if (full && state.payload.length === 0) state.payload = full;
+    this.finalizeToolPayload(state, full || state.payload);
     const chunks = this.maybeAnnounce(state);
-    return [...chunks, ...this.emitMissingPayload(state, full || state.payload)];
+    return [...chunks, ...this.emitMissingPayload(state, state.payload)];
   }
 
   private itemDone(event: JsonObject): JsonObject[] {
@@ -264,8 +276,9 @@ export class ChatAccumulator {
       if (!state.callId) state.callId = this.ids.normalize(stringValue(item.id) ?? `call_${state.slot}`);
       const full = toolPayload(item);
       if (full && state.payload.length === 0) state.payload = full;
+      this.finalizeToolPayload(state, full ?? state.payload);
       const chunks = this.maybeAnnounce(state);
-      return [...chunks, ...this.emitMissingPayload(state, full ?? state.payload)];
+      return [...chunks, ...this.emitMissingPayload(state, state.payload)];
     }
     if (item.type === "reasoning") return this.reasoningItemFallback(item, event);
     if (item.type === "message") return [...this.messageFallback(item, event), ...this.pendingAnnotationChunks()];
@@ -350,6 +363,10 @@ export class ChatAccumulator {
     const clone = structuredClone(item);
     if (clone.type === "tool_search_call" && clone.execution === "client" && typeof clone.call_id !== "string" && typeof clone.id === "string") clone.call_id = clone.id;
     if (isClientTool(clone) && typeof clone.call_id === "string") clone.call_id = this.ids.normalize(clone.call_id);
+    if (clone.type === "function_call" && typeof clone.name === "string") {
+      const payload = toolPayload(clone);
+      if (payload !== null) clone.arguments = repairCursorToolPayload(this.restoreName(clone.name), payload);
+    }
     if (clone.type === "message") this.rememberMessageAnnotations(clone);
     this.outputItems.push(clone);
   }
@@ -461,6 +478,15 @@ export class ChatAccumulator {
 
   private restoreName(name: string): string {
     return this.options.reverseToolNames?.get(name) ?? name;
+  }
+
+  private shouldBufferToolPayload(state: ToolState): boolean {
+    return state.type === "function_call" && this.restoreName(state.name) === CURSOR_TERMINAL_TOOL;
+  }
+
+  private finalizeToolPayload(state: ToolState, full: string): void {
+    if (!this.shouldBufferToolPayload(state)) return;
+    state.payload = repairCursorToolPayload(this.restoreName(state.name), full);
   }
 
   private appendReasoning(key: string, text: string): string {
@@ -616,6 +642,34 @@ function parseJsonOrString(value: string): unknown {
     return JSON.parse(value) as unknown;
   } catch {
     return value;
+  }
+}
+
+export function repairCursorToolPayload(name: string, payload: string): string {
+  if (name !== CURSOR_TERMINAL_TOOL) return payload;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(payload) as unknown;
+  } catch {
+    return payload;
+  }
+  const input = asObject(parsed);
+  if (!input || !Object.hasOwn(input, "notify_on_output")) return payload;
+  const notification = asObject(input.notify_on_output);
+  if (notification && cursorNotificationPatternIsSafe(notification.pattern)) return payload;
+  const repaired = structuredClone(input);
+  delete repaired.notify_on_output;
+  return JSON.stringify(repaired);
+}
+
+function cursorNotificationPatternIsSafe(value: unknown): boolean {
+  if (typeof value !== "string" || value.trim().length === 0 || value.length > 500) return false;
+  if (value.includes("(?") || /\\(?:[1-9]|k[<{'])/.test(value)) return false;
+  try {
+    void new RegExp(value, "m");
+    return true;
+  } catch {
+    return false;
   }
 }
 

@@ -39,7 +39,7 @@ describe("safe structural logging", () => {
       transport: "websocket",
       cacheMode: "key-only",
       cacheFallback: true,
-      responsesLite: true,
+      responsesLiteHeader: true,
       turnStateReused: false,
     });
     logger.responseShape([
@@ -52,7 +52,7 @@ describe("safe structural logging", () => {
       prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
       completion_tokens_details: { reasoning_tokens: 12 },
     }, 1234.4);
-    expect(logger.messages[0]).toBe("upstream transport=websocket responses_lite=true cache=key-only cache_fallback=true turn_state_reused=false");
+    expect(logger.messages[0]).toBe("upstream transport=websocket responses_lite_header=true cache=key-only cache_fallback=true turn_state_reused=false");
     expect(logger.messages[1]).toContain("elapsed_ms=1234");
     expect(logger.messages[1]).toContain("output=[function_call=1,reasoning=1]");
     expect(logger.messages[1]).toContain("usage_cached=80 usage_cache_write=10");

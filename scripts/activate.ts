@@ -1,0 +1,226 @@
+import { chmod, cp, mkdir, readFile, rm } from "node:fs/promises";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { parseBuildManifest } from "../src/build-id.ts";
+import {
+  commitInstallation,
+  installLaunchAgent,
+  persistentRunArguments,
+  rollbackInstallation,
+  type LaunchAgentTransaction,
+} from "./activation.ts";
+import { computeBuildId } from "./build-identity.ts";
+
+const root = join(import.meta.dir, "..");
+const dist = join(root, "dist");
+const binary = join(dist, "cursor-codex-local");
+const vsix = join(dist, "cursor-codex-local-helper.vsix");
+const appDir = join(homedir(), ".cursor-codex-local");
+const installDir = join(appDir, "current");
+const runtimePath = join(appDir, "runtime.json");
+const helperStatePath = join(appDir, "helper-windows.json");
+const extensionsIndexPath = join(homedir(), ".cursor", "extensions", "extensions.json");
+const launchAgentPath = join(homedir(), "Library", "LaunchAgents", "local.cursor-codex-local.session.plist");
+const launchLabel = "local.cursor-codex-local.session";
+const extensionId = "cursor-codex-local.cursor-codex-local-helper";
+const staleMs = 8_000;
+
+export async function activate(args = process.argv.slice(2)): Promise<void> {
+  if (process.platform !== "darwin") throw new Error("activation currently supports macOS only");
+  const uid = process.getuid?.();
+  if (uid === undefined) throw new Error("activation requires a per-user launchd domain");
+  const persistentArgs = persistentRunArguments(args);
+  await run([process.execPath, "run", join(root, "scripts", "build.ts")], { cwd: root });
+  const manifest = parseBuildManifest(await readJson(join(dist, "build.json")));
+  if (!manifest) throw new Error("build manifest is missing or invalid");
+  if (await computeBuildId(root) !== manifest.buildId) throw new Error("source changed after build; rerun activation");
+
+  const helpersBeforeInstall = liveHelpers(await readJson(helperStatePath)).length;
+  const stagedInstall = await stageInstallation(manifest.buildId);
+  let previousInstall: string | null = null;
+  let installationCommitted = false;
+  let launchAgent: LaunchAgentTransaction | null = null;
+  try {
+    previousInstall = await commitInstallation(stagedInstall, installDir);
+    installationCommitted = true;
+    launchAgent = await installLaunchAgent(join(installDir, "cursor-codex-local"), persistentArgs, {
+      appDir,
+      launchAgentPath,
+      launchLabel,
+      uid,
+      run: (command) => run(command),
+      runResult,
+    });
+    await run([join(installDir, "cursor-codex-local"), "setup"], { cwd: installDir });
+    if (await installedExtensionBuildId() !== manifest.buildId) {
+      throw new Error("Cursor installed a helper build that does not match the new proxy");
+    }
+    const runtime = await waitForRuntime(manifest.buildId, 150_000);
+    const health = await fetch(`http://127.0.0.1:${runtime.port}/health`).then((response) => response.json()) as Record<string, unknown>;
+    if (health.status !== "ok" || health.build_id !== manifest.buildId) {
+      throw new Error("the local health route does not match the activated build");
+    }
+
+    const activeHelpers = await waitForLiveHelpers(manifest.buildId, 20_000, helpersBeforeInstall > 0);
+    if (await computeBuildId(root) !== manifest.buildId) throw new Error("source changed during activation; rerun activation");
+    await launchAgent.commit();
+    if (previousInstall) await rm(previousInstall, { recursive: true, force: true }).catch(() => {});
+    process.stdout.write(
+      `Activated ${manifest.buildId.slice(0, 12)}.\n`
+      + `Proxy: PID ${runtime.pid}, ready on ${runtime.tunnelUrl ?? `http://127.0.0.1:${runtime.port}`}\n`
+      + `Cursor helper: installed${activeHelpers > 0 ? ` and active in ${activeHelpers} window${activeHelpers === 1 ? "" : "s"}` : "; it will load this build when desktop Cursor opens"}\n`,
+    );
+  } catch (error) {
+    const restore = async (): Promise<void> => {
+      if (installationCommitted) await rollbackInstallation(previousInstall, installDir);
+      else await rm(stagedInstall, { recursive: true, force: true });
+      if (previousInstall) await run([join(installDir, "cursor-codex-local"), "setup"], { cwd: installDir });
+    };
+    try {
+      if (launchAgent) await launchAgent.rollback(restore);
+      else await restore();
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "activation and rollback both failed");
+    }
+    throw error;
+  }
+}
+
+async function stageInstallation(buildId: string): Promise<string> {
+  await mkdir(appDir, { recursive: true, mode: 0o700 });
+  await chmod(appDir, 0o700);
+  const staged = join(appDir, `.next-${process.pid}-${crypto.randomUUID()}`);
+  await mkdir(staged, { mode: 0o700 });
+  try {
+    await cp(binary, join(staged, "cursor-codex-local"));
+    await chmod(join(staged, "cursor-codex-local"), 0o700);
+    await cp(vsix, join(staged, "cursor-codex-local-helper.vsix"));
+    await cp(join(dist, "build.json"), join(staged, "build.json"));
+    const stagedManifest = parseBuildManifest(await readJson(join(staged, "build.json")));
+    if (stagedManifest?.buildId !== buildId) throw new Error("staged installation identity mismatch");
+    return staged;
+  } catch (error) {
+    await rm(staged, { recursive: true, force: true });
+    throw error;
+  }
+}
+
+async function waitForRuntime(buildId: string, timeoutMs: number): Promise<RuntimeRecord> {
+  const deadline = Date.now() + timeoutMs;
+  let last: RuntimeRecord | null = null;
+  while (Date.now() < deadline) {
+    last = asRuntime(await readJson(runtimePath));
+    if (
+      last
+      && last.buildId === buildId
+      && last.status === "ready"
+      && Date.now() - last.lastSeenAt >= -staleMs
+      && Date.now() - last.lastSeenAt <= staleMs
+      && processAlive(last.pid)
+    ) return last;
+    await Bun.sleep(250);
+  }
+  throw new Error(`activated proxy did not become ready${last?.buildId ? ` (last build ${last.buildId.slice(0, 12)})` : ""}`);
+}
+
+async function waitForLiveHelpers(buildId: string, timeoutMs: number, required: boolean): Promise<number> {
+  if (!required) return 0;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const live = liveHelpers(await readJson(helperStatePath));
+    if (live.length > 0 && live.every((client) => client.buildId === buildId)) return live.length;
+    await Bun.sleep(250);
+  }
+  const stale = liveHelpers(await readJson(helperStatePath)).map((client) => client.buildId ?? "unidentified");
+  throw new Error(`active Cursor helper did not load build ${buildId.slice(0, 12)} (active: ${stale.join(", ") || "none"})`);
+}
+
+async function installedExtensionBuildId(): Promise<string | null> {
+  const index = await readJson(extensionsIndexPath);
+  if (!Array.isArray(index)) return null;
+  const installed = [...index].reverse().find((entry) => {
+    if (!entry || typeof entry !== "object") return false;
+    const identifier = (entry as { identifier?: { id?: unknown } }).identifier;
+    return identifier?.id === extensionId;
+  }) as { location?: { fsPath?: unknown } } | undefined;
+  const extensionPath = installed?.location?.fsPath;
+  if (typeof extensionPath !== "string") return null;
+  const packageJson = await readJson(join(extensionPath, "package.json"));
+  if (!packageJson || typeof packageJson !== "object" || Array.isArray(packageJson)) return null;
+  const buildId = (packageJson as Record<string, unknown>).cursorCodexLocalBuildId;
+  return typeof buildId === "string" ? buildId : null;
+}
+
+async function readJson(path: string): Promise<unknown> {
+  try {
+    return JSON.parse(await readFile(path, "utf8")) as unknown;
+  } catch {
+    return null;
+  }
+}
+
+async function run(command: string[], options: { cwd?: string } = {}): Promise<void> {
+  const result = Bun.spawn(command, { ...options, stdout: "inherit", stderr: "inherit" });
+  if (await result.exited !== 0) throw new Error(`command failed: ${command.join(" ")}`);
+}
+
+async function runResult(command: string[]): Promise<number> {
+  const result = Bun.spawn(command, { stdout: "ignore", stderr: "ignore" });
+  return result.exited;
+}
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+interface RuntimeRecord {
+  buildId: string;
+  pid: number;
+  port: number;
+  lastSeenAt: number;
+  status: string;
+  tunnelUrl: string | null;
+}
+
+function asRuntime(value: unknown): RuntimeRecord | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const runtime = value as Partial<RuntimeRecord>;
+  return typeof runtime.buildId === "string"
+    && Number.isSafeInteger(runtime.pid)
+    && runtime.pid! > 0
+    && Number.isSafeInteger(runtime.port)
+    && runtime.port! >= 0
+    && runtime.port! <= 65535
+    && Number.isFinite(runtime.lastSeenAt)
+    && typeof runtime.status === "string"
+    && (typeof runtime.tunnelUrl === "string" || runtime.tunnelUrl === null)
+    ? runtime as RuntimeRecord
+    : null;
+}
+
+interface LiveHelper {
+  lastSeenAt: number;
+  buildId?: string;
+}
+
+function liveHelpers(value: unknown): LiveHelper[] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return [];
+  const clients = (value as { clients?: unknown }).clients;
+  if (!clients || typeof clients !== "object" || Array.isArray(clients)) return [];
+  const now = Date.now();
+  return Object.values(clients).filter((client): client is LiveHelper => {
+    if (!client || typeof client !== "object") return false;
+    const heartbeat = client as Partial<LiveHelper>;
+    return Number.isFinite(heartbeat.lastSeenAt)
+      && now - heartbeat.lastSeenAt! >= -staleMs
+      && now - heartbeat.lastSeenAt! <= staleMs
+      && (heartbeat.buildId === undefined || typeof heartbeat.buildId === "string");
+  });
+}
+
+if (import.meta.main) await activate();

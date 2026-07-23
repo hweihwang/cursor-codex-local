@@ -18,11 +18,47 @@ export interface StartedTunnel {
   url: string;
 }
 
+export interface TunnelConnectOptions {
+  connect: (signal: AbortSignal) => Promise<StartedTunnel>;
+  onUnavailable: (message: string) => Promise<void> | void;
+  signal: AbortSignal;
+  sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+  initialDelayMs?: number;
+  maxDelayMs?: number;
+}
+
 export interface TunnelSupervisorOptions {
   restart: (signal: AbortSignal) => Promise<StartedTunnel>;
   onUnavailable: (message: string) => Promise<void> | void;
   onReady: (url: string, previousUrl: string) => Promise<void> | void;
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
+}
+
+export async function connectTunnelWithRetry(options: TunnelConnectOptions): Promise<StartedTunnel | null> {
+  let delay = options.initialDelayMs ?? 5_000;
+  const maxDelay = options.maxDelayMs ?? 60_000;
+  while (!options.signal.aborted) {
+    try {
+      return await options.connect(options.signal);
+    } catch (error) {
+      if (options.signal.aborted) return null;
+      const message = `Cloudflare tunnel startup failed: ${error instanceof Error ? error.message : String(error)}`;
+      try {
+        await abortable(Promise.resolve().then(() => options.onUnavailable(message)), options.signal);
+      } catch {
+        if (options.signal.aborted) return null;
+      }
+      try {
+        const sleep = options.sleep ? options.sleep(delay, options.signal) : Bun.sleep(delay);
+        await abortable(sleep, options.signal);
+      } catch (error) {
+        if (options.signal.aborted) return null;
+        throw error;
+      }
+      delay = Math.min(delay * 2, maxDelay);
+    }
+  }
+  return null;
 }
 
 export class TunnelSupervisor {
@@ -146,6 +182,33 @@ export function hasRegisteredTunnelConnection(text: string): boolean {
   return /registered tunnel connection/i.test(text);
 }
 
+export function cloudflaredErrorSummary(text: string): string | null {
+  const line = text
+    .replace(/\x1b\[[0-9;]*m/g, "")
+    .split(/\r?\n/)
+    .map((value) => value.trim())
+    .reverse()
+    .find((value) => /\b(?:ERR|FTL)\b|error|fail|too many|rate.?limit/i.test(value));
+  if (!line) return null;
+  const quoted = line.match(/\berror="([^"]+)"/i)?.[1];
+  const message = quoted ?? line.replace(/^.*?\b(?:ERR|FTL)\b\s*/i, "").split(/\s+\w+=/)[0]!;
+  return message
+    .replace(/\b(token|secret|password|authorization|credential|key)=("[^"]*"|\S+)/gi, "$1=[redacted]")
+    .replace(/https?:\/\/\S+/gi, (value) => {
+      try {
+        const url = new URL(value);
+        url.username = "";
+        url.password = "";
+        url.search = "";
+        url.hash = "";
+        return url.toString();
+      } catch {
+        return "[redacted-url]";
+      }
+    })
+    .slice(0, 512);
+}
+
 export async function waitForQuickTunnelBoundary(
   origin: string,
   options: {
@@ -243,6 +306,7 @@ export class QuickTunnel {
     });
     let publishedUrl: string | null = expectedUrl;
     let registered = false;
+    let outputTail = "";
     let resolveReady!: (url: string) => void;
     const readyPromise = new Promise<string>((resolve) => { resolveReady = resolve; });
     const maybeReady = () => {
@@ -250,8 +314,11 @@ export class QuickTunnel {
     };
     const onUrl = (url: string) => { publishedUrl = url; maybeReady(); };
     const onRegistered = () => { registered = true; maybeReady(); };
-    void consumeOutput(this.process.stdout as ReadableStream<Uint8Array>, onUrl, onRegistered, this.logger);
-    void consumeOutput(this.process.stderr as ReadableStream<Uint8Array>, onUrl, onRegistered, this.logger);
+    const onOutput = (text: string) => { outputTail = `${outputTail}${text}`.slice(-16 * 1024); };
+    const outputReaders = [
+      consumeOutput(this.process.stdout as ReadableStream<Uint8Array>, onUrl, onRegistered, onOutput, this.logger),
+      consumeOutput(this.process.stderr as ReadableStream<Uint8Array>, onUrl, onRegistered, onOutput, this.logger),
+    ];
     void this.process.exited.then((code) => {
       this.exitCode = code;
       this.resolveExited(code);
@@ -261,7 +328,11 @@ export class QuickTunnel {
       return await abortable(Promise.race([
         readyPromise,
         Bun.sleep(START_TIMEOUT_MS).then(() => { throw new AppError("cloudflared did not publish and register a tunnel within 30 seconds"); }),
-        this.process.exited.then((code) => { throw new AppError(`cloudflared exited before registering a tunnel (code ${code})`); }),
+        this.process.exited.then(async (code) => {
+          await Promise.allSettled(outputReaders);
+          const detail = cloudflaredErrorSummary(outputTail);
+          throw new AppError(`cloudflared exited before registering a tunnel (code ${code})${detail ? `: ${detail}` : ""}`);
+        }),
       ]), signal);
     } catch (error) {
       await this.stop();
@@ -326,6 +397,7 @@ async function consumeOutput(
   stream: ReadableStream<Uint8Array>,
   onUrl: (url: string) => void,
   onRegistered: () => void,
+  onOutput: (text: string) => void,
   logger: Logger,
 ): Promise<void> {
   const reader = stream.getReader();
@@ -335,7 +407,9 @@ async function consumeOutput(
     while (true) {
       const { value, done } = await reader.read();
       if (done) break;
-      buffer += decoder.decode(value, { stream: true });
+      const text = decoder.decode(value, { stream: true });
+      onOutput(text);
+      buffer += text;
       const url = extractQuickTunnelUrl(buffer);
       if (url) onUrl(url);
       if (hasRegisteredTunnelConnection(buffer)) onRegistered();

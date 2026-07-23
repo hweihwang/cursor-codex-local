@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cloudflaredArgs, extractQuickTunnelUrl, hasRegisteredTunnelConnection, namedTunnelArgs, TunnelSupervisor, waitForQuickTunnelBoundary, type RunningTunnel } from "../src/tunnel.ts";
+import { cloudflaredArgs, cloudflaredErrorSummary, connectTunnelWithRetry, extractQuickTunnelUrl, hasRegisteredTunnelConnection, namedTunnelArgs, TunnelSupervisor, waitForQuickTunnelBoundary, type RunningTunnel } from "../src/tunnel.ts";
 
 describe("quick tunnel", () => {
   test("ignores ambient Cloudflare configuration", () => {
@@ -22,6 +22,13 @@ describe("quick tunnel", () => {
     expect(extractQuickTunnelUrl("INF +https://valid-name.trycloudflare.com ready")).toBe("https://valid-name.trycloudflare.com");
     expect(extractQuickTunnelUrl("https://trycloudflare.com.evil.example")).toBeNull();
     expect(hasRegisteredTunnelConnection("INF Registered tunnel connection connIndex=0")).toBeTrue();
+  });
+
+  test("retains a redacted cloudflared startup diagnostic", () => {
+    expect(cloudflaredErrorSummary(
+      '2026-07-23T12:00:00Z ERR Failed to request quick tunnel error="Too Many Requests" token=private connIndex=0',
+    )).toBe("Too Many Requests");
+    expect(cloudflaredErrorSummary("routine informational output")).toBeNull();
   });
 
   test("waits for public health and authenticated-route protection", async () => {
@@ -73,6 +80,48 @@ describe("quick tunnel", () => {
       },
     })).rejects.toThrow("different proxy instance");
     expect(modelCalls).toBe(0);
+  });
+
+  test("retries initial tunnel startup without exiting the proxy", async () => {
+    const replacement = fakeTunnel();
+    const unavailable: string[] = [];
+    const delays: number[] = [];
+    let attempts = 0;
+    const connected = await connectTunnelWithRetry({
+      signal: new AbortController().signal,
+      connect: async () => {
+        attempts += 1;
+        if (attempts < 3) throw new Error(`attempt ${attempts}`);
+        return { tunnel: replacement.tunnel, url: "https://ready.trycloudflare.com" };
+      },
+      onUnavailable: (message) => { unavailable.push(message); },
+      sleep: async (milliseconds) => { delays.push(milliseconds); },
+      initialDelayMs: 100,
+      maxDelayMs: 1_000,
+    });
+    expect(connected?.url).toBe("https://ready.trycloudflare.com");
+    expect(attempts).toBe(3);
+    expect(delays).toEqual([100, 200]);
+    expect(unavailable).toEqual([
+      "Cloudflare tunnel startup failed: attempt 1",
+      "Cloudflare tunnel startup failed: attempt 2",
+    ]);
+  });
+
+  test("stops initial tunnel retries when the proxy shuts down", async () => {
+    const shutdown = new AbortController();
+    let sleeps = 0;
+    const connected = await connectTunnelWithRetry({
+      signal: shutdown.signal,
+      connect: async () => {
+        shutdown.abort(new Error("replacement requested"));
+        throw new Error("startup interrupted");
+      },
+      onUnavailable: () => { throw new Error("observer should not run"); },
+      sleep: async () => { sleeps += 1; },
+    });
+    expect(connected).toBeNull();
+    expect(sleeps).toBe(0);
   });
 
   test("restarts a dead tunnel and publishes the replacement URL", async () => {

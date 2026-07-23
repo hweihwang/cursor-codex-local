@@ -4,11 +4,18 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { promisify } from "node:util";
 import * as vscode from "vscode";
+import { BUILD_ID } from "../../src/build-id.ts";
 import {
+  buildsMatch,
   cursorEndpointMatches,
   leaderId,
   proxyBaseUrl,
   proxyIsReady,
+  rateLimitSummary,
+  recordHelperHeartbeat,
+  responseTelemetrySummary,
+  shouldToggleCursorApiMode,
+  supportedExtensionHost,
   type CursorApiState,
   type ProxyRuntime,
 } from "./state.ts";
@@ -28,10 +35,15 @@ const CLIENT_STALE_MS = 8_000;
 const PROXY_STALE_MS = 8_000;
 const KEY_POLL_MS = 5_000;
 const TOGGLE_SETTLE_MS = 2_000;
+const SQLITE_TIMEOUT_MS = 2_000;
 
 let controller: KeyFixController | null = null;
 
 export async function activate(context: any): Promise<void> {
+  if (!supportedExtensionHost(process.platform, vscode.env.appName)) {
+    console.warn(`[cursor-codex-local] unsupported host: ${vscode.env.appName} on ${process.platform}`);
+    return;
+  }
   controller = new KeyFixController(context);
   context.subscriptions.push(
     vscode.commands.registerCommand("cursorCodexLocal.toggleMode", () => controller?.toggleMode()),
@@ -55,6 +67,8 @@ class KeyFixController {
   private initialCheck: ReturnType<typeof setTimeout> | null = null;
   private watcher: fs.FSWatcher | null = null;
   private debounce: ReturnType<typeof setTimeout> | null = null;
+  private pendingTick: Promise<void> | null = null;
+  private dbReadAbort: AbortController | null = null;
   private running = false;
   private stopped = false;
   private leader = false;
@@ -62,6 +76,7 @@ class KeyFixController {
   private endpointState: "unknown" | "matching" | "stale" = "unknown";
   private checkedEndpointUrl: string | null = null;
   private warnedMismatchUrl: string | null = null;
+  private reloadRequested = false;
 
   constructor(private readonly context: any) {
     this.stateDbPath = path.join(path.dirname(context.globalStorageUri.fsPath), "state.vscdb");
@@ -76,7 +91,7 @@ class KeyFixController {
       this.initialCheck = null;
       void this.checkAndRefresh();
     }, 1_500);
-    this.timer = setInterval(() => void this.tick(), HEARTBEAT_MS);
+    this.timer = setInterval(() => this.scheduleTick(), HEARTBEAT_MS);
   }
 
   async stop(): Promise<void> {
@@ -86,11 +101,13 @@ class KeyFixController {
     if (this.initialCheck) clearTimeout(this.initialCheck);
     if (this.debounce) clearTimeout(this.debounce);
     this.watcher?.close();
-    this.status.dispose();
+    this.dbReadAbort?.abort(new Error("extension stopped"));
+    await this.pendingTick?.catch(() => {});
     await mutateHelperState(WINDOWS_PATH, LOCK_PATH, (state) => {
       delete state.clients[this.windowId];
       return state;
     }).catch(() => {});
+    this.status.dispose();
   }
 
   dispose(): void {
@@ -124,19 +141,28 @@ class KeyFixController {
   private async tick(): Promise<void> {
     if (this.stopped) return;
     const state = await mutateHelperState(WINDOWS_PATH, LOCK_PATH, (current) => {
-      const now = Date.now();
-      current.clients = Object.fromEntries(Object.entries(current.clients).filter(([, client]) => now - client.lastSeenAt <= CLIENT_STALE_MS));
-      current.clients[this.windowId] = { lastSeenAt: now };
-      return current;
+      return recordHelperHeartbeat(current, this.windowId, Date.now(), CLIENT_STALE_MS, !this.stopped, BUILD_ID);
     }).catch(() => null);
+    if (this.stopped) return;
     const wasLeader = this.leader;
     this.leader = !!state && leaderId(state, Date.now(), CLIENT_STALE_MS) === this.windowId;
     if (this.leader !== wasLeader) this.reconcileWatcher();
+    if (await this.reloadForInstalledUpgrade()) return;
     if (Date.now() >= this.nextKeyCheck) {
       this.nextKeyCheck = Date.now() + KEY_POLL_MS;
       await this.checkAndFix();
     }
     await this.refreshStatus();
+  }
+
+  private scheduleTick(): void {
+    if (this.stopped || this.pendingTick) return;
+    this.pendingTick = this.tick().finally(() => {
+      this.pendingTick = null;
+    });
+    void this.pendingTick.catch((error) => {
+      console.warn(`[cursor-codex-local] heartbeat failed: ${String(error)}`);
+    });
   }
 
   private reconcileWatcher(): void {
@@ -176,6 +202,11 @@ class KeyFixController {
         this.checkedEndpointUrl = null;
         return;
       }
+      if (!buildsMatch(runtime, BUILD_ID)) {
+        this.endpointState = "unknown";
+        this.checkedEndpointUrl = null;
+        return;
+      }
       const current = await this.readCursorApiState();
       const expected = proxyBaseUrl(runtime);
       this.checkedEndpointUrl = expected;
@@ -184,11 +215,14 @@ class KeyFixController {
         if (canRepair) await this.reconcileCursorApiMode(userInitiated);
         if (canRepair && expected && this.warnedMismatchUrl !== expected) {
           this.warnedMismatchUrl = expected;
-          const action = await vscode.window.showWarningMessage(
+          void vscode.window.showWarningMessage(
             "Cursor's OpenAI Base URL does not match the running Codex Local endpoint.",
             "Copy URL and Open Settings",
-          );
-          if (action) await this.repairBaseUrl();
+          ).then(async (action: string | undefined) => {
+            if (action && !this.stopped) await this.repairBaseUrl();
+          }).catch((error: unknown) => {
+            console.warn(`[cursor-codex-local] warning action failed: ${String(error)}`);
+          });
         }
         return;
       }
@@ -218,9 +252,8 @@ class KeyFixController {
       const [runtime, localMode] = await Promise.all([readJson<ProxyRuntime>(RUNTIME_PATH), readLocalMode()]);
       if (localMode && !proxyIsReady(runtime, Date.now(), PROXY_STALE_MS)) return;
       const current = await this.readCursorApiState();
-      if (typeof current?.useOpenAIKey !== "boolean") return;
-      const desired = localMode && cursorEndpointMatches(runtime, current.openAIBaseUrl);
-      if (current.useOpenAIKey === desired) return;
+      if (!shouldToggleCursorApiMode(localMode ? runtime : null, current, true)) return;
+      const desired = localMode && cursorEndpointMatches(runtime, current!.openAIBaseUrl);
       await vscode.commands.executeCommand(TOGGLE_COMMAND);
       const deadline = Date.now() + TOGGLE_SETTLE_MS;
       while (Date.now() < deadline) {
@@ -235,7 +268,19 @@ class KeyFixController {
     if (!fs.existsSync(this.stateDbPath)) return undefined;
     const escaped = STORAGE_KEY.replaceAll("'", "''");
     const query = `SELECT value FROM ItemTable WHERE key = '${escaped}';`;
-    const { stdout } = await execFileAsync("/usr/bin/sqlite3", ["-readonly", this.stateDbPath, query], { maxBuffer: 16 * 1024 * 1024 });
+    const abort = new AbortController();
+    this.dbReadAbort?.abort(new Error("superseded SQLite read"));
+    this.dbReadAbort = abort;
+    let stdout: string;
+    try {
+      ({ stdout } = await execFileAsync("/usr/bin/sqlite3", ["-readonly", this.stateDbPath, query], {
+        maxBuffer: 16 * 1024 * 1024,
+        timeout: SQLITE_TIMEOUT_MS,
+        signal: abort.signal,
+      }));
+    } finally {
+      if (this.dbReadAbort === abort) this.dbReadAbort = null;
+    }
     const raw = stdout.trim();
     if (!raw) return undefined;
     return JSON.parse(raw) as CursorApiState;
@@ -250,6 +295,14 @@ class KeyFixController {
       this.status.text = "$(circle-slash) Codex Local";
       this.status.tooltip = "Proxy stopped. Click to switch API mode.";
       this.status.command = "cursorCodexLocal.toggleMode";
+      return;
+    }
+    if (!buildsMatch(runtime, BUILD_ID)) {
+      this.endpointState = "unknown";
+      this.checkedEndpointUrl = null;
+      this.status.text = "$(sync-ignored) Codex Update Pending";
+      this.status.tooltip = `Helper ${shortBuild(BUILD_ID)} is waiting for proxy ${shortBuild(runtime!.buildId)}.`;
+      this.status.command = undefined;
       return;
     }
     if (!localMode) {
@@ -276,9 +329,25 @@ class KeyFixController {
     }
     this.status.command = "cursorCodexLocal.toggleMode";
     this.status.text = "$(radio-tower) Codex Local";
-    this.status.tooltip = this.leader
+    const tooltip = this.leader
       ? "Custom API mode active; this window repairs the API-key toggle. Click to use Cursor built-ins."
       : "Custom API mode active; another Cursor window repairs the API-key toggle. Click to use Cursor built-ins.";
+    const quota = rateLimitSummary(runtime, Date.now());
+    const response = responseTelemetrySummary(runtime, Date.now());
+    this.status.tooltip = [tooltip, quota, response].filter((line): line is string => !!line).join("\n");
+  }
+
+  private async reloadForInstalledUpgrade(): Promise<boolean> {
+    const runtime = await readJson<ProxyRuntime>(RUNTIME_PATH);
+    if (!proxyIsReady(runtime, Date.now(), PROXY_STALE_MS) || buildsMatch(runtime, BUILD_ID)) return false;
+    if (!this.reloadRequested && await installedBuildId(this.context.extensionPath) === runtime!.buildId) {
+      this.reloadRequested = true;
+      console.info(`[cursor-codex-local] restarting extension host for build ${shortBuild(runtime!.buildId)}`);
+      await vscode.commands.executeCommand("workbench.action.restartExtensionHost");
+      return true;
+    }
+    await this.refreshStatus();
+    return true;
   }
 }
 
@@ -290,4 +359,13 @@ async function readLocalMode(): Promise<boolean> {
 async function readJson<T>(file: string): Promise<T | null> {
   try { return JSON.parse(await fs.promises.readFile(file, "utf8")) as T; }
   catch { return null; }
+}
+
+async function installedBuildId(extensionPath: string): Promise<string | null> {
+  const packageJson = await readJson<Record<string, unknown>>(path.join(extensionPath, "package.json"));
+  return typeof packageJson?.cursorCodexLocalBuildId === "string" ? packageJson.cursorCodexLocalBuildId : null;
+}
+
+function shortBuild(buildId: string): string {
+  return buildId.slice(0, 12);
 }

@@ -2,28 +2,30 @@ import { arch, platform, release } from "node:os";
 import { APP_NAME, APP_VERSION, CODEX_RESPONSES_URL, UPSTREAM_HEADERS_TIMEOUT_MS } from "./constants.ts";
 import { AppError } from "./errors.ts";
 import { isInvalidReasoningFailure, stripInvalidReasoning } from "./protocol/reasoning.ts";
+import { currentRateLimitSnapshot, parseRateLimitHeaders, withRateLimitContext } from "./rate-limits.ts";
 import { ResponsesWebSocketPool, type WebSocketFactory } from "./responses-websocket.ts";
 import type { CodexAuth } from "./auth/codex-auth.ts";
-import type { JsonObject } from "./types.ts";
+import type { JsonObject, RateLimitSnapshot } from "./types.ts";
 
 export interface UpstreamRequest {
   body: JsonObject;
   promptCacheKey: string;
   installationId: string;
   turnState?: string | null;
-  useResponsesLite?: boolean;
+  sendResponsesLiteHeader?: boolean;
   signal?: AbortSignal;
   onInvalidReasoning?: (repairedBody: JsonObject) => void;
   onTurnState?: (value: string) => void;
   attestation?: string | null;
   onDiagnostics?: (diagnostics: UpstreamDiagnostics) => void;
+  onRateLimits?: (snapshot: RateLimitSnapshot) => void;
 }
 
 export interface UpstreamDiagnostics {
   transport: "http" | "websocket";
   cacheMode: "implicit" | "explicit" | "retention-24h" | "retention-memory" | "key-only" | "off";
   cacheFallback: boolean;
-  responsesLite: boolean;
+  responsesLiteHeader: boolean;
   turnStateReused: boolean;
 }
 
@@ -71,21 +73,28 @@ export class CodexUpstream implements UpstreamTransport {
   }
 
   async start(request: UpstreamRequest): Promise<Response> {
+    const originalOnRateLimits = request.onRateLimits;
+    const scopedRequest: UpstreamRequest = {
+      ...request,
+      ...(originalOnRateLimits
+        ? { onRateLimits: (snapshot: RateLimitSnapshot) => notifyObserver(originalOnRateLimits, snapshot) }
+        : {}),
+    };
     const requestedBody = request.body;
     let cacheFallback = implicitCacheFallback(requestedBody);
     const cacheKey = cacheCapabilityKey(requestedBody);
     let body = cacheKey && this.implicitCacheControlsSupported.get(cacheKey) === false && cacheFallback ? cacheFallback : requestedBody;
     let usedCacheFallback = body !== requestedBody;
     let snapshot = await this.auth.freshSnapshot();
-    const websocket = await this.startWebSocket({ ...request, body }, snapshot.accessToken, snapshot.accountId);
+    const websocket = await this.startWebSocket({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
     if (websocket) {
       return this.success(request, websocket.response, websocket.body, usedCacheFallback || websocket.body !== body);
     }
-    let response = await this.dispatchWithRetries({ ...request, body }, snapshot.accessToken, snapshot.accountId);
+    let response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
     if (response.status === 401) {
       await response.body?.cancel().catch(() => {});
       snapshot = await this.auth.refreshAfterUnauthorized(snapshot.accessToken);
-      response = await this.dispatchWithRetries({ ...request, body }, snapshot.accessToken, snapshot.accountId);
+      response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
     }
     if (response.ok) {
       if (cacheFallback && cacheKey) this.implicitCacheControlsSupported.set(cacheKey, !usedCacheFallback);
@@ -97,7 +106,7 @@ export class CodexUpstream implements UpstreamTransport {
       const repaired = stripInvalidReasoning(body);
       if (repaired) {
         request.onInvalidReasoning?.(repaired);
-        response = await this.dispatchWithRetries({ ...request, body: repaired }, snapshot.accessToken, snapshot.accountId);
+        response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId);
         body = repaired;
         cacheFallback = implicitCacheFallback(body);
         if (response.ok) {
@@ -108,7 +117,7 @@ export class CodexUpstream implements UpstreamTransport {
       }
     }
     if (response.status === 400 && cacheFallback && !usedCacheFallback) {
-      response = await this.dispatchWithRetries({ ...request, body: cacheFallback }, snapshot.accessToken, snapshot.accountId);
+      response = await this.dispatchWithRetries({ ...scopedRequest, body: cacheFallback }, snapshot.accessToken, snapshot.accountId);
       body = cacheFallback;
       usedCacheFallback = true;
       if (response.ok) {
@@ -120,7 +129,7 @@ export class CodexUpstream implements UpstreamTransport {
         const repaired = stripInvalidReasoning(body);
         if (repaired) {
           request.onInvalidReasoning?.(repaired);
-          response = await this.dispatchWithRetries({ ...request, body: repaired }, snapshot.accessToken, snapshot.accountId);
+          response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId);
           if (response.ok) {
             if (cacheKey) this.implicitCacheControlsSupported.set(cacheKey, false);
             return this.success(request, response, repaired, usedCacheFallback);
@@ -129,7 +138,10 @@ export class CodexUpstream implements UpstreamTransport {
         }
       }
     }
-    throw upstreamError(response.status, detail, response.headers.get("x-request-id"), retryAfterMs(response.headers));
+    throw withRateLimitContext(
+      upstreamError(response.status, detail, response.headers.get("x-request-id"), retryAfterMs(response.headers)),
+      currentRateLimitSnapshot(parseRateLimitHeaders(response.headers)),
+    );
   }
 
   close(): void {
@@ -137,13 +149,15 @@ export class CodexUpstream implements UpstreamTransport {
   }
 
   private success(request: UpstreamRequest, response: Response, body: JsonObject, cacheFallback: boolean): Response {
-    request.onDiagnostics?.({
-      transport: response.headers.get("x-codex-upstream-transport") === "websocket" ? "websocket" : "http",
-      cacheMode: promptCacheMode(body),
-      cacheFallback,
-      responsesLite: request.useResponsesLite === true,
-      turnStateReused: !!request.turnState,
-    });
+    if (request.onDiagnostics) {
+      notifyObserver(request.onDiagnostics, {
+        transport: response.headers.get("x-codex-upstream-transport") === "websocket" ? "websocket" : "http",
+        cacheMode: promptCacheMode(body),
+        cacheFallback,
+        responsesLiteHeader: request.sendResponsesLiteHeader === true,
+        turnStateReused: !!request.turnState,
+      });
+    }
     return response;
   }
 
@@ -161,9 +175,10 @@ export class CodexUpstream implements UpstreamTransport {
       headers: this.requestHeaders(request, accessToken, accountId, true),
       authKey: `${accountId}\0${accessToken}`,
       turnState: request.turnState,
-      useResponsesLite: request.useResponsesLite,
+      sendResponsesLiteHeader: request.sendResponsesLiteHeader,
       signal: request.signal,
       onTurnState: request.onTurnState,
+      ...(request.onRateLimits ? { onRateLimits: request.onRateLimits } : {}),
     });
     return response ? { response, body } : null;
   }
@@ -178,6 +193,8 @@ export class CodexUpstream implements UpstreamTransport {
         await this.sleepFn(backoffMs(attempt + 1), request.signal);
         continue;
       }
+      const rateLimits = parseRateLimitHeaders(response.headers);
+      if (rateLimits && request.onRateLimits) notifyObserver(request.onRateLimits, rateLimits);
       if (!isRetryableStatus(response.status) || attempt >= this.maxRetries) return response;
       const delay = retryAfterMs(response.headers) ?? backoffMs(attempt + 1);
       await response.body?.cancel("retrying transient upstream response").catch(() => {});
@@ -230,7 +247,7 @@ export class CodexUpstream implements UpstreamTransport {
       headers.accept = "text/event-stream";
       headers["content-type"] = "application/json";
       if (request.turnState) headers["x-codex-turn-state"] = request.turnState;
-      if (request.useResponsesLite) headers["x-openai-internal-codex-responses-lite"] = "true";
+      if (request.sendResponsesLiteHeader) headers["x-openai-internal-codex-responses-lite"] = "true";
     }
     if (request.attestation) headers["x-oai-attestation"] = request.attestation;
     if (turnMetadata) headers["x-codex-turn-metadata"] = turnMetadata;
@@ -366,4 +383,12 @@ function asObject(value: unknown): JsonObject | null {
 
 function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function notifyObserver<T>(observer: (value: T) => void, value: T): void {
+  try {
+    observer(value);
+  } catch {
+    // Observability must never change transport behavior.
+  }
 }

@@ -8,15 +8,17 @@ import { isInvalidReasoningFailure, stripInvalidReasoning } from "./protocol/rea
 import { normalizeRequest } from "./protocol/request.ts";
 import { ChatAccumulator, encodeDone, encodeSse } from "./protocol/response.ts";
 import { parseSse } from "./protocol/sse.ts";
+import { parseRateLimitEvent, withRateLimitContext } from "./rate-limits.ts";
 import { validBearer } from "./security/keychain.ts";
-import type { AppConfig, JsonObject } from "./types.ts";
-import type { UpstreamTransport } from "./upstream.ts";
+import type { AppConfig, JsonObject, RateLimitSnapshot, ResponseTelemetry, Usage } from "./types.ts";
+import type { UpstreamDiagnostics, UpstreamTransport } from "./upstream.ts";
 
 const MAX_STREAM_RETRIES = 5;
 const MAX_ATTESTATION_BYTES = 64 * 1024;
 
 export interface ServerDependencies {
   config: AppConfig;
+  buildId: string;
   proxyKey: string;
   installationId: string;
   instanceNonce: string;
@@ -24,6 +26,14 @@ export interface ServerDependencies {
   upstream: UpstreamTransport;
   logger: Logger;
   state?: ConversationStateStore;
+  onRateLimits?: (snapshot: RateLimitSnapshot) => void;
+  onResponse?: (snapshot: ResponseTelemetry) => void;
+}
+
+interface ResponseObserver {
+  resetFirstOutput(): void;
+  chunks(chunks: readonly JsonObject[]): void;
+  completed(items: readonly JsonObject[], usage: Usage | null, elapsedMs: number): void;
 }
 
 export function createRequestHandler(deps: ServerDependencies): (request: Request) => Promise<Response> {
@@ -33,7 +43,7 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
       return Response.json(
-        { status: "ok", instance_nonce: deps.instanceNonce },
+        { status: "ok", instance_nonce: deps.instanceNonce, build_id: deps.buildId },
         { headers: { ...securityHeaders(), "cache-control": "no-store" } },
       );
     }
@@ -52,6 +62,16 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
     if (request.method !== "POST" || url.pathname !== "/v1/chat/completions") {
       return Response.json({ error: { message: "method not allowed", type: "invalid_request_error", code: null } }, { status: 405, headers: securityHeaders() });
     }
+    let requestRateLimits: RateLimitSnapshot | null = null;
+    const captureRateLimits = (snapshot: RateLimitSnapshot): void => {
+      const changed = !requestRateLimits || !sameRateLimit(requestRateLimits, snapshot);
+      requestRateLimits = snapshot;
+      if (changed) deps.onRateLimits?.(snapshot);
+    };
+    const captureRateLimitEvent = (event: JsonObject): void => {
+      const snapshot = parseRateLimitEvent(event);
+      if (snapshot) captureRateLimits(snapshot);
+    };
     try {
       const contentLength = Number(request.headers.get("content-length") ?? 0);
       if (Number.isFinite(contentLength) && contentLength > MAX_REQUEST_BYTES) {
@@ -76,26 +96,79 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
         defaultReasoningEffort: deps.config.defaultReasoningEffort,
         models: deps.models,
         conversationIdentity: transportIdentity ?? fallbackIdentity,
+        injectNativeWebSearch: deps.config.nativeWebSearch,
       });
       const prepared = state.prepare(normalized.upstream, normalized.promptCacheKey, deps.installationId);
       deps.logger.requestShape(prepared.body);
       const startedAt = performance.now();
+      const replayedReasoningItems = encryptedReasoningCount(prepared.body.input)
+        - encryptedReasoningCount(normalized.upstream.input);
+      const clientToolResults = trailingClientToolOutputCount(prepared.body.input);
+      let diagnostics: UpstreamDiagnostics | null = null;
+      let firstOutputAt: number | null = null;
+      let turnStateReceived = false;
+      const responseObserver: ResponseObserver = {
+        resetFirstOutput() {
+          firstOutputAt = null;
+        },
+        chunks(chunks) {
+          if (firstOutputAt === null && chunks.some(chatChunkIsMeaningful)) firstOutputAt = performance.now();
+        },
+        completed(items, usage, elapsedMs) {
+          if (!deps.onResponse) return;
+          try {
+            deps.onResponse(responseTelemetry({
+              publicModel: normalized.publicModel,
+              diagnostics,
+              turnStateReceived,
+              replayedReasoningItems: Math.max(0, replayedReasoningItems),
+              clientToolResults,
+              elapsedMs,
+              firstOutputMs: firstOutputAt === null ? null : firstOutputAt - startedAt,
+              items,
+              usage,
+            }));
+          } catch {
+            deps.logger.warn("response telemetry observer failed");
+          }
+        },
+      };
       const abort = new AbortController();
       const onAbort = () => abort.abort(request.signal.reason);
       request.signal.addEventListener("abort", onAbort, { once: true });
       if (request.signal.aborted) onAbort();
       let turnState = prepared.turnState;
       let upstreamBody = prepared.body;
+      let sendResponsesLiteHeader = normalized.sendResponsesLiteHeader;
+      let nativeWebSearchFallbackUsed = false;
+      const applyNativeWebSearchFallback = (error: unknown): boolean => {
+        if (
+          nativeWebSearchFallbackUsed
+          || !normalized.useResponsesLite
+          || !normalized.injectedWebSearch
+          || !isLiteNativeWebSearchRejection(error)
+        ) return false;
+        const fallback = withoutNativeWebSearch(upstreamBody);
+        if (!fallback) return false;
+        nativeWebSearchFallbackUsed = true;
+        upstreamBody = fallback;
+        sendResponsesLiteHeader = true;
+        turnState = null;
+        state.clearTurnState(prepared.scope);
+        deps.logger.warn(`native web search omitted for one ${normalized.publicModel} retry after a Responses Lite incompatibility`);
+        return true;
+      };
       const startUpstream = async (): Promise<Response> => {
         const upstream = await deps.upstream.start({
           body: upstreamBody,
           promptCacheKey: normalized.promptCacheKey,
           installationId: deps.installationId,
           turnState,
-          useResponsesLite: normalized.sendResponsesLiteHeader,
+          sendResponsesLiteHeader,
           signal: abort.signal,
           attestation: requestAttestation(request.headers),
           onTurnState: (value) => {
+            turnStateReceived = true;
             turnState ??= value;
             state.captureTurnState(prepared.scope, value);
           },
@@ -104,10 +177,15 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
             turnState = null;
             state.clear(prepared.scope);
           },
-          onDiagnostics: (diagnostics) => deps.logger.upstreamShape(diagnostics),
+          onDiagnostics: (value) => {
+            diagnostics = value;
+            deps.logger.upstreamShape(value);
+          },
+          onRateLimits: captureRateLimits,
         });
         const responseTurnState = upstream.headers.get("x-codex-turn-state");
         if (responseTurnState) {
+          turnStateReceived = true;
           turnState ??= responseTurnState;
           state.captureTurnState(prepared.scope, responseTurnState);
         }
@@ -116,6 +194,12 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
       };
       const retryUpstream = async (error: unknown, attempt: number): Promise<Response | null> => {
         if (abort.signal.aborted) return null;
+        if (applyNativeWebSearchFallback(error)) return startUpstream();
+        if (error instanceof AppError && error.code === "empty_response") {
+          if (attempt > 1) return null;
+          turnState = null;
+          state.clearTurnState(prepared.scope);
+        }
         let repaired = false;
         const invalidReasoning = isInvalidReasoningFailure(error);
         if (invalidReasoning) {
@@ -134,7 +218,12 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
       };
       let upstream: Response;
       try {
-        upstream = await startUpstream();
+        try {
+          upstream = await startUpstream();
+        } catch (error) {
+          if (!applyNativeWebSearchFallback(error)) throw error;
+          upstream = await startUpstream();
+        }
       } catch (error) {
         request.signal.removeEventListener("abort", onAbort);
         throw error;
@@ -151,16 +240,32 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
             state,
             deps.logger,
             startedAt,
+            () => requestRateLimits,
+            captureRateLimitEvent,
+            responseObserver,
           );
         } finally {
           request.signal.removeEventListener("abort", onAbort);
         }
       }
-      return streamingResponse(upstream, retryUpstream, normalized.publicModel, normalized.reverseToolNames, normalized.wantsUsage, abort, prepared.scope, state, deps.logger, startedAt, () => {
-        request.signal.removeEventListener("abort", onAbort);
-      });
+      return streamingResponse(
+        upstream,
+        retryUpstream,
+        normalized.publicModel,
+        normalized.reverseToolNames,
+        normalized.wantsUsage,
+        abort,
+        prepared.scope,
+        state,
+        deps.logger,
+        startedAt,
+        () => requestRateLimits,
+        captureRateLimitEvent,
+        responseObserver,
+        () => request.signal.removeEventListener("abort", onAbort),
+      );
     } catch (error) {
-      return errorResponse(error);
+      return errorResponse(withRateLimitContext(error, requestRateLimits));
     }
   };
 }
@@ -190,25 +295,36 @@ async function nonStreamingResponse(
   state: ConversationStateStore,
   logger: Logger,
   startedAt: number,
+  rateLimits: () => RateLimitSnapshot | null,
+  captureRateLimitEvent: (event: JsonObject) => void,
+  observer: ResponseObserver,
 ): Promise<Response> {
   let upstream = initialUpstream;
   for (let attempt = 0; ; attempt += 1) {
+    if (attempt > 0) observer.resetFirstOutput();
     const mapper = new ChatAccumulator({ publicModel, reverseToolNames });
     try {
       for await (const event of parseSse(upstream.body!, {
         firstEventTimeoutMs: UPSTREAM_FIRST_EVENT_TIMEOUT_MS,
         idleEventTimeoutMs: UPSTREAM_IDLE_EVENT_TIMEOUT_MS,
         signal: abort.signal,
-      })) mapper.consume(event);
+      })) {
+        captureRateLimitEvent(event);
+        const chunks = mapper.consume(event);
+        observer.chunks(chunks);
+      }
       mapper.assertTerminal();
       const items = mapper.responseItems();
       state.record(scope, items);
-      logger.responseShape(items, mapper.usageDetails(), performance.now() - startedAt);
+      const usage = mapper.usageDetails();
+      const elapsedMs = performance.now() - startedAt;
+      logger.responseShape(items, usage, elapsedMs);
+      observer.completed(items, usage, elapsedMs);
       return Response.json(mapper.toCompletion(), { headers: securityHeaders() });
     } catch (error) {
-      if (attempt >= MAX_STREAM_RETRIES) throw error;
+      if (attempt >= MAX_STREAM_RETRIES) throw withRateLimitContext(error, rateLimits());
       const retry = await retryUpstream(error, attempt + 1);
-      if (!retry) throw error;
+      if (!retry) throw withRateLimitContext(error, rateLimits());
       upstream = retry;
     }
   }
@@ -225,6 +341,9 @@ function streamingResponse(
   state: ConversationStateStore,
   logger: Logger,
   startedAt: number,
+  rateLimits: () => RateLimitSnapshot | null,
+  captureRateLimitEvent: (event: JsonObject) => void,
+  observer: ResponseObserver,
   cleanup: () => void,
 ): Response {
   let keepalive: ReturnType<typeof setInterval> | null = null;
@@ -245,7 +364,9 @@ function streamingResponse(
               idleEventTimeoutMs: UPSTREAM_IDLE_EVENT_TIMEOUT_MS,
               signal: abort.signal,
             })) {
+              captureRateLimitEvent(event);
               const chunks = mapper.consume(event);
+              observer.chunks(chunks);
               if (!exposed && chunks.some(chatChunkIsMeaningful)) {
                 for (const chunk of buffered) controller.enqueue(encodeSse(chunk));
                 buffered.length = 0;
@@ -258,7 +379,10 @@ function streamingResponse(
             for (const chunk of buffered) controller.enqueue(encodeSse(chunk));
             const items = mapper.responseItems();
             state.record(scope, items);
-            logger.responseShape(items, mapper.usageDetails(), performance.now() - startedAt);
+            const usage = mapper.usageDetails();
+            const elapsedMs = performance.now() - startedAt;
+            logger.responseShape(items, usage, elapsedMs);
+            observer.completed(items, usage, elapsedMs);
             controller.enqueue(encodeDone());
             break;
           } catch (error) {
@@ -273,7 +397,10 @@ function streamingResponse(
         }
       } catch (error) {
         if (!cancelled) {
-          const appError = error instanceof AppError ? error : new AppError(error instanceof Error ? error.message : String(error));
+          const contextual = withRateLimitContext(error, rateLimits());
+          const appError = contextual instanceof AppError
+            ? contextual
+            : new AppError(contextual instanceof Error ? contextual.message : String(contextual));
           controller.enqueue(encodeSse({ error: { message: appError.message, type: appError.type, code: appError.code } }));
           controller.enqueue(encodeDone());
         }
@@ -400,8 +527,7 @@ function chatChunkIsMeaningful(chunk: JsonObject): boolean {
   return choices.some((value) => {
     const choice = value && typeof value === "object" && !Array.isArray(value) ? value as JsonObject : null;
     const delta = choice?.delta && typeof choice.delta === "object" && !Array.isArray(choice.delta) ? choice.delta as JsonObject : null;
-    return choice?.finish_reason !== null && choice?.finish_reason !== undefined
-      || typeof delta?.content === "string" && delta.content.length > 0
+    return typeof delta?.content === "string" && delta.content.length > 0
       || typeof delta?.refusal === "string" && delta.refusal.length > 0
       || typeof delta?.reasoning_content === "string" && delta.reasoning_content.length > 0
       || Array.isArray(delta?.tool_calls) && delta.tool_calls.length > 0
@@ -413,6 +539,107 @@ function retryableStreamError(error: unknown, signal: AbortSignal): boolean {
   if (signal.aborted) return false;
   if (error instanceof AppError) return error.retryable;
   return !(error instanceof DOMException && error.name === "AbortError");
+}
+
+function isLiteNativeWebSearchRejection(error: unknown): boolean {
+  if (!(error instanceof AppError) || error.status !== 400) return false;
+  const detail = `${error.code ?? ""} ${error.message}`.toLowerCase();
+  if (!/(unsupported|not supported|only supports|invalid|not allowed|cannot)/.test(detail)) return false;
+  const mentionsWebSearch = detail.includes("web_search");
+  const mentionsAdditionalTools = detail.includes("additional_tools");
+  const mentionsLite = detail.includes("responses lite")
+    || detail.includes("responses-lite")
+    || detail.includes("x-openai-internal-codex-responses-lite")
+    || detail.includes("x_openai_internal_codex_responses_lite");
+  return mentionsWebSearch && (mentionsAdditionalTools || mentionsLite)
+    || mentionsLite && detail.includes("only supports function tools");
+}
+
+function withoutNativeWebSearch(body: JsonObject): JsonObject | null {
+  if (!Array.isArray(body.tools)) return null;
+  const tools = body.tools.filter((value) => {
+    return !(value && typeof value === "object" && !Array.isArray(value) && (value as JsonObject).type === "web_search");
+  });
+  if (tools.length === body.tools.length) return null;
+  const fallback = structuredClone(body);
+  if (tools.length > 0) fallback.tools = structuredClone(tools);
+  else delete fallback.tools;
+  return fallback;
+}
+
+function sameRateLimit(left: RateLimitSnapshot, right: RateLimitSnapshot): boolean {
+  return left.limitName === right.limitName
+    && left.primary.usedPercent === right.primary.usedPercent
+    && left.primary.windowMinutes === right.primary.windowMinutes
+    && left.primary.resetsAt === right.primary.resetsAt;
+}
+
+function encryptedReasoningCount(value: unknown): number {
+  if (!Array.isArray(value)) return 0;
+  return value.filter((item) => {
+    return item && typeof item === "object" && !Array.isArray(item)
+      && (item as JsonObject).type === "reasoning"
+      && typeof (item as JsonObject).encrypted_content === "string";
+  }).length;
+}
+
+function trailingClientToolOutputCount(value: unknown): number {
+  if (!Array.isArray(value)) return 0;
+  let count = 0;
+  for (let index = value.length - 1; index >= 0; index -= 1) {
+    const item = value[index];
+    if (!item || typeof item !== "object" || Array.isArray(item)) break;
+    const output = item as JsonObject;
+    const isOutput = output.type === "function_call_output"
+      || output.type === "custom_tool_call_output"
+      || (output.type === "tool_search_output" && output.execution === "client");
+    if (!isOutput) break;
+    count += 1;
+  }
+  return count;
+}
+
+function responseTelemetry(options: {
+  publicModel: string;
+  diagnostics: UpstreamDiagnostics | null;
+  turnStateReceived: boolean;
+  replayedReasoningItems: number;
+  clientToolResults: number;
+  elapsedMs: number;
+  firstOutputMs: number | null;
+  items: readonly JsonObject[];
+  usage: Usage | null;
+}): ResponseTelemetry {
+  const reasoning = options.items.filter((item) => item.type === "reasoning");
+  return {
+    observedAt: Date.now(),
+    model: /^[\x20-\x7e]{1,128}$/.test(options.publicModel) ? options.publicModel : "unknown",
+    transport: options.diagnostics?.transport ?? null,
+    cacheMode: options.diagnostics?.cacheMode ?? null,
+    cacheFallback: options.diagnostics?.cacheFallback ?? false,
+    responsesLiteHeader: options.diagnostics?.responsesLiteHeader ?? false,
+    turnStateReused: options.diagnostics?.turnStateReused ?? false,
+    turnStateReceived: options.turnStateReceived,
+    replayedReasoningItems: options.replayedReasoningItems,
+    clientToolResults: options.clientToolResults,
+    elapsedMs: Math.max(0, Math.round(options.elapsedMs)),
+    firstOutputMs: options.firstOutputMs === null ? null : Math.max(0, Math.round(options.firstOutputMs)),
+    usage: options.usage ? structuredClone(options.usage) : null,
+    output: {
+      items: options.items.length,
+      clientToolCalls: options.items.filter(isClientToolCall).length,
+      webSearchCalls: options.items.filter((item) => item.type === "web_search_call").length,
+      reasoningItems: reasoning.length,
+      encryptedReasoningItems: reasoning.filter((item) => typeof item.encrypted_content === "string").length,
+      reasoningSummaries: reasoning.filter((item) => Array.isArray(item.summary) && item.summary.length > 0).length,
+    },
+  };
+}
+
+function isClientToolCall(item: JsonObject): boolean {
+  return item.type === "function_call"
+    || item.type === "custom_tool_call"
+    || (item.type === "tool_search_call" && item.execution === "client");
 }
 
 function waitBeforeStreamRetry(error: unknown, attempt: number, signal: AbortSignal): Promise<void> {

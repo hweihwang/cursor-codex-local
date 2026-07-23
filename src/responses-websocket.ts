@@ -1,6 +1,7 @@
 import { createHash, type Hash } from "node:crypto";
 import { AppError } from "./errors.ts";
-import type { JsonObject } from "./types.ts";
+import { parseRateLimitEvent, parseRateLimitHeaders } from "./rate-limits.ts";
+import type { JsonObject, RateLimitSnapshot } from "./types.ts";
 
 const SESSION_TTL_MS = 30 * 60 * 1_000;
 const MAX_SESSION_AGE_MS = 55 * 60 * 1_000;
@@ -24,9 +25,10 @@ export interface ResponsesWebSocketRequest {
   headers: Record<string, string>;
   authKey: string;
   turnState: string | null | undefined;
-  useResponsesLite: boolean | undefined;
+  sendResponsesLiteHeader: boolean | undefined;
   signal: AbortSignal | undefined;
   onTurnState: ((value: string) => void) | undefined;
+  onRateLimits?: (snapshot: RateLimitSnapshot) => void;
 }
 
 interface LastResponse {
@@ -250,7 +252,9 @@ class ResponsesWebSocketSession {
         return;
       }
       const turnState = websocketTurnState(event);
-      if (turnState) request.onTurnState?.(turnState);
+      if (turnState && request.onTurnState) notifyObserver(request.onTurnState, turnState);
+      const rateLimits = parseRateLimitEvent(event, this.now()) ?? websocketRateLimits(event, this.now());
+      if (rateLimits && request.onRateLimits) notifyObserver(request.onRateLimits, rateLimits);
       if (event.type === "response.output_item.done") {
         const item = asObject(event.item);
         if (item) appendResponseItem(state, item, event);
@@ -271,7 +275,7 @@ class ResponsesWebSocketSession {
       }
       controller?.enqueue(encoder.encode(`data: ${data}\n\n`));
       if (state.terminal) {
-        if (event.type === "response.completed") finish(true, false);
+        if (event.type === "response.completed") finish(state.outputItemKeys.size > 0, false);
         else if (event.type === "response.incomplete") finish(false, false);
         else finish(false, true);
       }
@@ -334,7 +338,7 @@ function websocketBody(
   const metadata = asObject(body.client_metadata) ? { ...asObject(body.client_metadata)! } : {};
   metadata["x-codex-ws-stream-request-start-ms"] = String(now);
   if (request.turnState) metadata["x-codex-turn-state"] = request.turnState;
-  if (request.useResponsesLite) metadata.ws_request_header_x_openai_internal_codex_responses_lite = "true";
+  if (request.sendResponsesLiteHeader) metadata.ws_request_header_x_openai_internal_codex_responses_lite = "true";
   body.client_metadata = metadata;
 
   if (previousResponse && previousResponse.propertiesFingerprint === propertiesFingerprint) {
@@ -400,13 +404,19 @@ function appendResponseItem(state: SessionRequestState, item: JsonObject, event:
 }
 
 function websocketTurnState(event: JsonObject): string | null {
-  if (event.type !== "response.metadata") return null;
+  if (event.type !== "response.metadata" && event.type !== "codex.response.metadata") return null;
   const headers = asObject(event.headers);
   if (!headers) return null;
   for (const [name, value] of Object.entries(headers)) {
     if (name.toLowerCase() === "x-codex-turn-state") return stringValue(Array.isArray(value) ? value[0] : value);
   }
   return null;
+}
+
+function websocketRateLimits(event: JsonObject, observedAt: number): RateLimitSnapshot | null {
+  if (event.type !== "response.metadata" && event.type !== "codex.response.metadata") return null;
+  const headers = asObject(event.headers);
+  return headers ? parseRateLimitHeaders(headers, observedAt) : null;
 }
 
 function waitForOpen(socket: WebSocketLike, signal?: AbortSignal): Promise<void> {
@@ -466,4 +476,12 @@ function asObject(value: unknown): JsonObject | null {
 
 function stringValue(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
+}
+
+function notifyObserver<T>(observer: (value: T) => void, value: T): void {
+  try {
+    observer(value);
+  } catch {
+    // Observability must never interrupt websocket event processing.
+  }
 }

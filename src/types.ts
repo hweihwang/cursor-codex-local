@@ -14,11 +14,67 @@ export interface AppConfig {
   tunnelUrl?: string | null;
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort | null;
+  nativeWebSearch: boolean;
   verbose: boolean;
+}
+
+export interface RateLimitWindow {
+  usedPercent: number;
+  windowMinutes: number | null;
+  resetsAt: number | null;
+}
+
+export interface RateLimitSnapshot {
+  limitName: string | null;
+  primary: RateLimitWindow;
+  observedAt: number;
+}
+
+export interface ResponseOutputTelemetry {
+  items: number;
+  clientToolCalls: number;
+  webSearchCalls: number;
+  reasoningItems: number;
+  encryptedReasoningItems: number;
+  reasoningSummaries: number;
+}
+
+export interface ResponseTelemetry {
+  observedAt: number;
+  model: string;
+  transport: "http" | "websocket" | null;
+  cacheMode: string | null;
+  cacheFallback: boolean;
+  responsesLiteHeader: boolean;
+  turnStateReused: boolean;
+  turnStateReceived: boolean;
+  replayedReasoningItems: number;
+  clientToolResults: number;
+  elapsedMs: number;
+  firstOutputMs: number | null;
+  usage: Usage | null;
+  output: ResponseOutputTelemetry;
+}
+
+export interface RuntimeTelemetry {
+  completedResponses: number;
+  websocketResponses: number;
+  httpResponses: number;
+  inputTokens: number;
+  cachedTokens: number;
+  cacheWriteTokens: number;
+  outputTokens: number;
+  reasoningTokens: number;
+  clientToolCalls: number;
+  clientToolResults: number;
+  webSearchCalls: number;
+  replayedReasoningItems: number;
+  lastResponse: ResponseTelemetry | null;
 }
 
 export interface RuntimeState {
   schemaVersion: 1;
+  buildId: string;
   pid: number;
   port: number;
   startedAt: number;
@@ -27,6 +83,8 @@ export interface RuntimeState {
   tunnelUrl: string | null;
   customApiMode: boolean;
   lastError: string | null;
+  rateLimit: RateLimitSnapshot | null;
+  telemetry: RuntimeTelemetry;
 }
 
 export interface Usage {
@@ -52,4 +110,5 @@ export interface NormalizedRequest {
   reverseToolNames: Map<string, string>;
   useResponsesLite: boolean;
   sendResponsesLiteHeader: boolean;
+  injectedWebSearch: boolean;
 }

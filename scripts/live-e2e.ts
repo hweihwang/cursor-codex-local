@@ -4,7 +4,7 @@ import { Logger } from "../src/log.ts";
 import { loadModels } from "../src/models.ts";
 import type { WebSocketLike } from "../src/responses-websocket.ts";
 import { createRequestHandler } from "../src/server.ts";
-import type { JsonObject } from "../src/types.ts";
+import type { JsonObject, RateLimitSnapshot, ResponseTelemetry } from "../src/types.ts";
 import { CodexUpstream, type UpstreamRequest, type UpstreamTransport } from "../src/upstream.ts";
 
 interface RecordShape {
@@ -26,6 +26,7 @@ interface RecordShape {
   reasoningSummary: string | null;
   responsesLiteHeader: boolean;
   liveWebSearch: boolean;
+  rateLimitObserved: boolean;
 }
 
 const records: RecordShape[] = [];
@@ -95,15 +96,27 @@ const recording: UpstreamTransport = {
       turnId: typeof metadata?.turn_id === "string" ? metadata.turn_id : null,
       toolChoice: request.body.tool_choice,
       reasoningSummary: typeof reasoning?.summary === "string" ? reasoning.summary : null,
-      responsesLiteHeader: request.useResponsesLite === true,
+      responsesLiteHeader: request.sendResponsesLiteHeader === true,
       liveWebSearch: hostedTools.some((tool) => tool.type === "web_search" && tool.external_web_access === true),
+      rateLimitObserved: false,
     };
     records.push(record);
+    const observedRequest: UpstreamRequest = {
+      ...request,
+      onTurnState: (value) => {
+        record.responseTurnState = true;
+        request.onTurnState?.(value);
+      },
+      onRateLimits: (snapshot) => {
+        record.rateLimitObserved = true;
+        request.onRateLimits?.(snapshot);
+      },
+    };
     const response = typeof request.body.prompt_cache_key === "string" && request.body.prompt_cache_key.endsWith("-http-cache-probe")
-      ? await httpOnly.start(request)
-      : await actual.start(request);
+      ? await httpOnly.start(observedRequest)
+      : await actual.start(observedRequest);
     record.transport = response.headers.get("x-codex-upstream-transport") === "websocket" ? "websocket" : "http";
-    record.responseTurnState = !!response.headers.get("x-codex-turn-state");
+    record.responseTurnState ||= !!response.headers.get("x-codex-turn-state");
     const wire = await response.clone().text();
     for (const line of wire.split(/\r?\n/)) {
       if (!line.startsWith("data: ") || line === "data: [DONE]") continue;
@@ -136,6 +149,8 @@ const model = models.find((item) => item.slug === "gpt-5.6-sol");
 if (!model) throw new Error("gpt-5.6-sol is unavailable");
 const legacyModel = models.find((item) => item.slug === "gpt-5.5");
 if (!legacyModel) throw new Error("gpt-5.5 is unavailable");
+let latestRateLimit: RateLimitSnapshot | null = null;
+const responseTelemetry: ResponseTelemetry[] = [];
 const handler = createRequestHandler({
   config: {
     host: "127.0.0.1",
@@ -143,8 +158,10 @@ const handler = createRequestHandler({
     tunnel: false,
     defaultModel: model.publicId,
     defaultReasoningEffort: null,
+    nativeWebSearch: true,
     verbose: false,
   },
+  buildId: "live-e2e",
   proxyKey: "live-test-key",
   installationId: crypto.randomUUID(),
   instanceNonce: "live-e2e-instance",
@@ -152,6 +169,8 @@ const handler = createRequestHandler({
   upstream: recording,
   logger: new Logger(false),
   state: new ConversationStateStore(),
+  onRateLimits: (snapshot) => { latestRateLimit = snapshot; },
+  onResponse: (snapshot) => { responseTelemetry.push(snapshot); },
 });
 
 const user = `ccl-live-${crypto.randomUUID()}`;
@@ -186,7 +205,7 @@ const first = await call({
 assert(first.toolCall.name === "echo_value" && !!first.toolCall.id, "first response did not call echo_value");
 assert(
   first.responseItems.some((item) => item.type === "reasoning" && typeof item.encrypted_content === "string"),
-  `first response did not expose encrypted reasoning (${JSON.stringify(records[0])})`,
+  `first response did not expose encrypted reasoning (${JSON.stringify(first.records)})`,
 );
 
 const second = await call({
@@ -205,7 +224,15 @@ const second = await call({
     { role: "tool", tool_call_id: first.toolCall.id, content: "1121" },
   ],
 });
-assert(second.content.length > 0, "second response did not finish the tool loop");
+assert(
+  second.content.length > 0,
+  `second response did not finish the tool loop (${JSON.stringify({
+    toolCall: second.toolCall.name ?? null,
+    reasoningLength: second.reasoning.length,
+    responseTypes: second.responseItems.map((item) => item.type),
+    attempts: second.records,
+  })})`,
+);
 
 const third = await call({
   ...common,
@@ -225,7 +252,7 @@ const third = await call({
     { role: "user", content: "Do not call a tool. Reply with NEXT only." },
   ],
 });
-assert(third.content.trim() === "NEXT", `third response was not exactly NEXT (${JSON.stringify(third.content)}; ${JSON.stringify(records[2]?.eventShapes)})`);
+assert(third.content.trim() === "NEXT", `third response was not exactly NEXT (${JSON.stringify(third.content)}; ${JSON.stringify(third.records)})`);
 
 const builtins = await call({
   ...common,
@@ -333,7 +360,8 @@ const legacy = await call({
 assert(legacy.content.trim() === "LEGACY_OK", `legacy cache request was not exactly LEGACY_OK (${JSON.stringify(legacy.content)})`);
 
 const httpCacheProbeKey = `${user}-http-cache-probe`;
-const httpCacheProbe = await call({
+const cachePrefix = Array(256).fill("alpha beta gamma delta epsilon zeta eta theta").join(" ");
+const httpCacheWarm = await call({
   model: model.publicId,
   prompt_cache_key: httpCacheProbeKey,
   user: httpCacheProbeKey,
@@ -341,9 +369,25 @@ const httpCacheProbe = await call({
   stream: true,
   stream_options: { include_usage: true },
   prompt_cache_options: { mode: "implicit", ttl: "30m" },
-  messages: [{ role: "user", content: "Reply with CACHE_OK only." }],
+  messages: [{ role: "user", content: `${cachePrefix}\n\nReply with CACHE_WARM only.` }],
 });
-assert(httpCacheProbe.content.trim() === "CACHE_OK", `HTTP cache response was not exactly CACHE_OK (${JSON.stringify(httpCacheProbe.content)})`);
+assert(httpCacheWarm.content.trim() === "CACHE_WARM", `HTTP cache warm response was not exactly CACHE_WARM (${JSON.stringify(httpCacheWarm.content)})`);
+const httpCacheHit = await call({
+  model: model.publicId,
+  prompt_cache_key: httpCacheProbeKey,
+  user: httpCacheProbeKey,
+  reasoning: { effort: "low", summary: "auto" },
+  stream: true,
+  stream_options: { include_usage: true },
+  prompt_cache_options: { mode: "implicit", ttl: "30m" },
+  messages: [{ role: "user", content: `${cachePrefix}\n\nReply with CACHE_HIT only.` }],
+});
+assert(httpCacheHit.content.trim() === "CACHE_HIT", `HTTP cache-hit response was not exactly CACHE_HIT (${JSON.stringify(httpCacheHit.content)})`);
+const cacheReadTokens = asObject(httpCacheHit.usage?.prompt_tokens_details)?.cached_tokens;
+assert(
+  typeof cacheReadTokens === "number" && cacheReadTokens > 0,
+  `HTTP prompt cache did not report a hit (${JSON.stringify(httpCacheHit.usage)})`,
+);
 
 const nativeSearch = await call({
   model: model.publicId,
@@ -368,7 +412,6 @@ assert(
   `native web search did not expose a Chat URL citation (${JSON.stringify(nativeSearch.annotations)})`,
 );
 
-const websocketSendStart = websocketSends.length;
 const websocketCacheKey = `${user}-websocket`;
 const websocketProbe = await call({
   model: model.publicId,
@@ -397,22 +440,30 @@ const websocketNext = await call({
   ],
 });
 assert(websocketNext.content.trim() === "WS_NEXT", `websocket continuation was not exactly WS_NEXT (${JSON.stringify(websocketNext.content)})`);
-const websocketProbeSends = websocketSends.slice(websocketSendStart);
+const websocketProbeSends = [...websocketProbe.websocketSends, ...websocketNext.websocketSends];
 
-assert(records.length === 12, "unexpected upstream call count");
-assert(records.slice(0, 7).every((record) => record.promptCacheOptions && record.streamOptions), "cache or stream options were not preserved");
-assert(records.slice(0, 7).every((record) => record.transport === "websocket"), `implicit cache options blocked WebSocket transport (${JSON.stringify(records.slice(0, 7))})`);
-assert(!records[7]!.promptCacheOptions, "unsupported legacy implicit cache options reached upstream");
-assert(records[8]!.promptCacheOptions && records[8]!.transport === "http", "dedicated HTTP cache probe did not preserve modern cache options");
-assert(records.slice(9).every((record) => record.transport === "websocket"), `websocket transport fell back to HTTP (${JSON.stringify(records.slice(9))})`);
-assert(records[9]!.toolTypes[0] === "web_search", "native web search was not injected");
-assert(records[9]!.liveWebSearch, "native web search was not configured for live OpenAI access");
-assert(!records[9]!.responsesLiteHeader, "Responses Lite header blocked hosted native web search");
-assert(records[9]!.reasoningSummary === "concise", "omitted reasoning summary did not default to concise");
-assert(websocketProbeSends.length === 2, `unexpected websocket send count (${JSON.stringify(websocketProbeSends)})`);
-assert(!websocketProbeSends[0]!.previousResponseId, "first websocket request unexpectedly continued another response");
+const logicalRecords = [
+  first, second, third, builtins, custom, mediaFirst, mediaSecond, legacy,
+  httpCacheWarm, httpCacheHit, nativeSearch, websocketProbe, websocketNext,
+].map((result) => {
+  const record = result.records.at(-1);
+  if (!record) throw new Error("logical live call made no upstream attempt");
+  return record;
+});
+assert(logicalRecords.length === 13, "unexpected logical call count");
+assert(logicalRecords.slice(0, 7).every((record) => record.promptCacheOptions && record.streamOptions), "cache or stream options were not preserved");
+assert(logicalRecords.slice(0, 7).every((record) => record.transport === "websocket"), `implicit cache options blocked WebSocket transport (${JSON.stringify(logicalRecords.slice(0, 7))})`);
+assert(!logicalRecords[7]!.promptCacheOptions, "unsupported legacy implicit cache options reached upstream");
+assert(logicalRecords.slice(8, 10).every((record) => record.promptCacheOptions && record.transport === "http"), "dedicated HTTP cache probes did not preserve modern cache options");
+assert(logicalRecords.slice(10).every((record) => record.transport === "websocket"), `websocket transport fell back to HTTP (${JSON.stringify(logicalRecords.slice(10))})`);
+assert(logicalRecords[10]!.toolTypes[0] === "web_search", "native web search was not injected");
+assert(logicalRecords[10]!.liveWebSearch, "native web search was not configured for live OpenAI access");
+assert(!logicalRecords[10]!.responsesLiteHeader, "Responses Lite header blocked hosted native web search");
+assert(logicalRecords[10]!.reasoningSummary === "concise", "omitted reasoning summary did not default to concise");
+assert(websocketProbe.websocketSends.length > 0, "first websocket probe made no websocket request");
+assert(websocketProbe.websocketSends.every((send) => !send.previousResponseId), "first websocket request unexpectedly continued another response");
 assert(
-  websocketProbeSends[1]!.previousResponseId && websocketProbeSends[1]!.inputCount === 1,
+  websocketNext.websocketSends.some((send) => send.previousResponseId && send.inputCount === 1),
   `websocket continuation did not send one incremental item (${JSON.stringify(websocketProbeSends)})`,
 );
 const cacheProbeRequests = physical.filter((request) => request.promptCacheKey === httpCacheProbeKey);
@@ -420,31 +471,43 @@ const cacheControlsAccepted = cacheProbeRequests.some((request) => request.promp
 const implicitCacheFallback = cacheProbeRequests.some((request) => request.promptCacheOptions && request.status === 400)
   && cacheProbeRequests.some((request) => !request.promptCacheOptions && request.status >= 200 && request.status < 300);
 assert(cacheControlsAccepted || implicitCacheFallback, "implicit prompt-cache compatibility failed");
-assert(records[0]!.sessionId === records[1]!.sessionId && records[0]!.turnId === records[1]!.turnId, "same-turn metadata changed");
-assert(records[1]!.turnId !== records[2]!.turnId, "new user turn reused turn metadata");
-if (records[0]!.responseTurnState) assert(records[1]!.turnState, "same-turn follow-up omitted x-codex-turn-state");
-else assert(!records[1]!.turnState, "same-turn follow-up invented x-codex-turn-state");
-assert(records[1]!.reasoningItems >= records[0]!.responseReasoningItems, "same-turn follow-up omitted encrypted reasoning");
-assert(!records[2]!.turnState, "new user turn retained stale x-codex-turn-state");
+assert(logicalRecords[0]!.sessionId === logicalRecords[1]!.sessionId && logicalRecords[0]!.turnId === logicalRecords[1]!.turnId, "same-turn metadata changed");
+assert(logicalRecords[1]!.turnId !== logicalRecords[2]!.turnId, "new user turn reused turn metadata");
+if (logicalRecords[0]!.responseTurnState) assert(logicalRecords[1]!.turnState, "same-turn follow-up omitted x-codex-turn-state");
+else assert(!logicalRecords[1]!.turnState, "same-turn follow-up invented x-codex-turn-state");
+assert(logicalRecords[1]!.reasoningItems >= logicalRecords[0]!.responseReasoningItems, "same-turn follow-up omitted encrypted reasoning");
+assert(!logicalRecords[2]!.turnState, "new user turn retained stale x-codex-turn-state");
 assert(
-  records[2]!.reasoningItems >= records[0]!.responseReasoningItems + records[1]!.responseReasoningItems,
-  `new turn omitted prior encrypted reasoning items (${JSON.stringify(records.map((record) => ({ sent: record.reasoningItems, received: record.responseReasoningItems })))})`,
+  logicalRecords[2]!.reasoningItems >= logicalRecords[0]!.responseReasoningItems + logicalRecords[1]!.responseReasoningItems,
+  `new turn omitted prior encrypted reasoning items (${JSON.stringify(logicalRecords.map((record) => ({ sent: record.reasoningItems, received: record.responseReasoningItems })))})`,
 );
-assert(records[3]!.toolTypes.join(",") === "web_search,tool_search,namespace", "built-in tool declarations changed");
-assert(records[3]!.toolChoice === "none", "explicit tool choice changed");
+assert(logicalRecords[3]!.toolTypes.join(",") === "web_search,tool_search,namespace", "built-in tool declarations changed");
+assert(logicalRecords[3]!.toolChoice === "none", "explicit tool choice changed");
+assert(records.some((record) => record.rateLimitObserved), "Codex websocket quota event was not observed");
+assert(latestRateLimit !== null, "rate-limit snapshot did not reach the runtime callback");
+assert(responseTelemetry.length === logicalRecords.length, "response telemetry did not cover every logical call");
+assert(responseTelemetry.some((snapshot) => snapshot.transport === "websocket"), "response telemetry missed WebSocket transport");
+assert(responseTelemetry.some((snapshot) => (snapshot.usage?.prompt_tokens_details?.cached_tokens ?? 0) > 0), "response telemetry missed cache-read usage");
+assert(responseTelemetry.some((snapshot) => (snapshot.usage?.completion_tokens_details?.reasoning_tokens ?? 0) > 0), "response telemetry missed reasoning usage");
+assert(responseTelemetry.some((snapshot) => snapshot.output.clientToolCalls > 0), "response telemetry missed client tool calls");
+assert(responseTelemetry.some((snapshot) => snapshot.clientToolResults > 0), "response telemetry missed returned client tool results");
+assert(responseTelemetry.some((snapshot) => snapshot.replayedReasoningItems > 0), "response telemetry missed encrypted reasoning replay");
+assert(responseTelemetry.some((snapshot) => snapshot.output.webSearchCalls > 0), "response telemetry missed native web search");
 
 process.stdout.write(`${JSON.stringify({
-  calls: records.length,
+  logicalCalls: logicalRecords.length,
+  upstreamAttempts: records.length,
   transports: records.map((record) => record.transport),
-  reasoningReplay: records.map((record) => record.reasoningItems),
-  turnState: records.map((record) => ({ sent: record.turnState, received: record.responseTurnState })),
-  cacheControlsPreserved: records.slice(0, 7).every((record) => record.promptCacheOptions && record.streamOptions),
-  cacheBackendMode: cacheControlsAccepted ? "native" : "implicit-key-fallback",
-  legacyImplicitCacheNormalized: !records[7]!.promptCacheOptions,
-  turnStateAvailable: records[0]!.responseTurnState,
+  reasoningReplay: logicalRecords.map((record) => record.reasoningItems),
+  turnState: logicalRecords.map((record) => ({ sent: record.turnState, received: record.responseTurnState })),
+  cacheControlsPreserved: logicalRecords.slice(0, 7).every((record) => record.promptCacheOptions && record.streamOptions),
+  cacheControlBackendMode: cacheControlsAccepted ? "native" : "implicit-key-fallback",
+  cacheReadTokens,
+  legacyImplicitCacheNormalized: !logicalRecords[7]!.promptCacheOptions,
+  turnStateAvailable: logicalRecords[0]!.responseTurnState,
   encryptedReasoningExposed: first.responseItems.some((item) => item.type === "reasoning" && typeof item.encrypted_content === "string"),
   summaryVisible: first.reasoning.length > 0 || second.reasoning.length > 0,
-  detailedUsageVisible: [first.usage, second.usage, third.usage, builtins.usage, custom.usage, mediaFirst.usage, mediaSecond.usage]
+  detailedUsageVisible: [first.usage, second.usage, third.usage, builtins.usage, custom.usage, mediaFirst.usage, mediaSecond.usage, httpCacheWarm.usage, httpCacheHit.usage]
     .some((usage) => !!usage?.prompt_tokens_details || !!usage?.completion_tokens_details),
   nextTurnExact: third.content.trim() === "NEXT",
   builtinsSchemaAccepted: builtins.content.includes("BUILTINS"),
@@ -452,10 +515,22 @@ process.stdout.write(`${JSON.stringify({
   multimodalToolOutputExact: mediaSecond.content.trim() === "MEDIA_OK",
   nativeWebSearch: nativeSearch.responseItems.some((item) => item.type === "web_search_call"),
   nativeWebSearchCitation: nativeSearch.annotations.some((annotation) => annotation.type === "url_citation"),
-  nativeWebSearchLive: records[9]!.liveWebSearch,
-  cursorCacheOptionsWebsocket: records.slice(0, 7).every((record) => record.transport === "websocket"),
-  websocketTransport: records.slice(10).every((record) => record.transport === "websocket"),
-  websocketContinuation: websocketProbeSends[1]?.previousResponseId === true && websocketProbeSends[1]?.inputCount === 1,
+  nativeWebSearchLive: logicalRecords[10]!.liveWebSearch,
+  cursorCacheOptionsWebsocket: logicalRecords.slice(0, 7).every((record) => record.transport === "websocket"),
+  websocketTransport: logicalRecords.slice(11).every((record) => record.transport === "websocket"),
+  websocketContinuation: websocketNext.websocketSends.some((send) => send.previousResponseId && send.inputCount === 1),
+  rateLimitObserved: records.some((record) => record.rateLimitObserved),
+  rateLimitRuntimeCallback: latestRateLimit !== null,
+  responseTelemetry: {
+    calls: responseTelemetry.length,
+    websocket: responseTelemetry.filter((snapshot) => snapshot.transport === "websocket").length,
+    cachedTokens: responseTelemetry.reduce((total, snapshot) => total + (snapshot.usage?.prompt_tokens_details?.cached_tokens ?? 0), 0),
+    reasoningTokens: responseTelemetry.reduce((total, snapshot) => total + (snapshot.usage?.completion_tokens_details?.reasoning_tokens ?? 0), 0),
+    toolCalls: responseTelemetry.reduce((total, snapshot) => total + snapshot.output.clientToolCalls, 0),
+    toolResults: responseTelemetry.reduce((total, snapshot) => total + snapshot.clientToolResults, 0),
+    reasoningReplay: responseTelemetry.reduce((total, snapshot) => total + snapshot.replayedReasoningItems, 0),
+    webSearchCalls: responseTelemetry.reduce((total, snapshot) => total + snapshot.output.webSearchCalls, 0),
+  },
 })}\n`);
 actual.close();
 httpOnly.close();
@@ -467,7 +542,11 @@ async function call(body: JsonObject): Promise<{
   annotations: JsonObject[];
   toolCall: { id?: string; name?: string; arguments?: string };
   usage: JsonObject | null;
+  records: RecordShape[];
+  websocketSends: Array<{ previousResponseId: boolean; inputCount: number }>;
 }> {
+  const recordStart = records.length;
+  const websocketSendStart = websocketSends.length;
   const response = await handler(new Request("http://127.0.0.1/v1/chat/completions", {
     method: "POST",
     headers: { authorization: "Bearer live-test-key", "content-type": "application/json" },
@@ -521,6 +600,8 @@ async function call(body: JsonObject): Promise<{
     annotations,
     toolCall,
     usage: chunks.map((chunk) => asObject(chunk.usage)).find((usage) => usage) ?? null,
+    records: records.slice(recordStart),
+    websocketSends: websocketSends.slice(websocketSendStart),
   };
 }
 

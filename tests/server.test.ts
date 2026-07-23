@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { ConversationStateStore } from "../src/conversation-state.ts";
 import { AppError } from "../src/errors.ts";
 import { Logger } from "../src/log.ts";
 import { createRequestHandler, streamRetryDelayMs, type ServerDependencies } from "../src/server.ts";
@@ -10,12 +11,28 @@ function upstreamSse(events: Record<string, unknown>[]): Response {
   });
 }
 
+function successfulSse(text = "ok"): Response {
+  return upstreamSse([
+    { type: "response.output_text.delta", item_id: "m1", delta: text },
+    { type: "response.completed", response: { status: "completed" } },
+  ]);
+}
+
 function dependencies(responseFactory = () => upstreamSse([
   { type: "response.output_text.delta", item_id: "m1", delta: "hello" },
   { type: "response.completed", response: { status: "completed", usage: { input_tokens: 2, output_tokens: 1 } } },
 ])): ServerDependencies {
   return {
-    config: { host: "127.0.0.1", port: 0, tunnel: false, defaultModel: "ccl-gpt-5.5", defaultReasoningEffort: "high", verbose: false },
+    config: {
+      host: "127.0.0.1",
+      port: 0,
+      tunnel: false,
+      defaultModel: "ccl-gpt-5.5",
+      defaultReasoningEffort: "high",
+      nativeWebSearch: true,
+      verbose: false,
+    },
+    buildId: "test-build",
     proxyKey: "secret",
     installationId: "11111111-1111-4111-8111-111111111111",
     instanceNonce: "test-instance",
@@ -55,7 +72,7 @@ describe("HTTP boundary", () => {
     const handler = createRequestHandler(dependencies());
     const health = await handler(new Request("http://127.0.0.1/health"));
     expect(health.status).toBe(200);
-    expect(await health.json()).toEqual({ status: "ok", instance_nonce: "test-instance" });
+    expect(await health.json()).toEqual({ status: "ok", instance_nonce: "test-instance", build_id: "test-build" });
     expect((await handler(new Request("http://127.0.0.1/v1/models"))).status).toBe(401);
     expect((await handler(request("/settings"))).status).toBe(404);
   });
@@ -82,6 +99,86 @@ describe("HTTP boundary", () => {
     expect(text).toContain('"content":"hello"');
     expect(text).toContain("data: [DONE]");
     expect(text).not.toContain('"error"');
+  });
+
+  test("reports safe real-response cache, reasoning, tool, and transport telemetry", async () => {
+    const snapshots: any[] = [];
+    const deps = dependencies();
+    deps.onResponse = (snapshot) => snapshots.push(snapshot);
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        upstreamRequest.onDiagnostics?.({
+          transport: "websocket",
+          cacheMode: "key-only",
+          cacheFallback: false,
+          responsesLiteHeader: false,
+          turnStateReused: false,
+        });
+        upstreamRequest.onTurnState?.("opaque-turn-state");
+        return upstreamSse([
+          { type: "response.output_item.done", output_index: 0, item: reasoningItem(7) },
+          {
+            type: "response.output_item.done",
+            output_index: 1,
+            item: { type: "function_call", id: "fc_1", call_id: "call_1", name: "read_file", arguments: '{"path":"a"}' },
+          },
+          {
+            type: "response.output_item.done",
+            output_index: 2,
+            item: { type: "web_search_call", id: "ws_1", status: "completed" },
+          },
+          {
+            type: "response.completed",
+            response: {
+              status: "completed",
+              output: [],
+              usage: {
+                input_tokens: 100,
+                output_tokens: 20,
+                input_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
+                output_tokens_details: { reasoning_tokens: 12 },
+              },
+            },
+          },
+        ]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        input: [{ role: "user", content: "inspect" }],
+        tools: [{ type: "function", name: "read_file", parameters: { type: "object" } }],
+        stream: true,
+      }),
+    }));
+    await response.text();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toMatchObject({
+      model: "ccl-gpt-5.5",
+      transport: "websocket",
+      cacheMode: "key-only",
+      cacheFallback: false,
+      turnStateReused: false,
+      turnStateReceived: true,
+      replayedReasoningItems: 0,
+      clientToolResults: 0,
+      usage: {
+        prompt_tokens: 100,
+        prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
+        completion_tokens_details: { reasoning_tokens: 12 },
+      },
+      output: {
+        items: 3,
+        clientToolCalls: 1,
+        webSearchCalls: 1,
+        reasoningItems: 1,
+        encryptedReasoningItems: 1,
+        reasoningSummaries: 1,
+      },
+    });
+    expect(snapshots[0].firstOutputMs).toBeNumber();
+    expect(snapshots[0].elapsedMs).toBeGreaterThanOrEqual(snapshots[0].firstOutputMs);
+    expect(JSON.stringify(snapshots[0])).not.toContain("opaque-turn-state");
   });
 
   test("reports truncated upstream streams as errors", async () => {
@@ -115,6 +212,227 @@ describe("HTTP boundary", () => {
     expect(calls).toBe(2);
     expect(text).toContain("recovered");
     expect(text).not.toContain('"error"');
+  });
+
+  test("retries an outputless completed response with fresh routing", async () => {
+    let calls = 0;
+    const turnStates: Array<string | null | undefined> = [];
+    const deps = dependencies();
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        calls += 1;
+        turnStates.push(upstreamRequest.turnState);
+        if (calls === 1) {
+          upstreamRequest.onTurnState?.("empty-state");
+          return upstreamSse([{ type: "response.completed", response: { status: "completed", output: [] } }]);
+        }
+        return upstreamSse([
+          { type: "response.output_text.delta", item_id: "m1", delta: "recovered" },
+          { type: "response.completed", response: { status: "completed" } },
+        ]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(calls).toBe(2);
+    expect(turnStates).toEqual([null, null]);
+    expect(text).toContain("recovered");
+    expect(text).not.toContain('"error"');
+  });
+
+  test("bounds repeated outputless completions to one retry", async () => {
+    let calls = 0;
+    const deps = dependencies(() => {
+      calls += 1;
+      return upstreamSse([{ type: "response.completed", response: { status: "completed", output: [] } }]);
+    });
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(calls).toBe(2);
+    expect(text).toContain('"code":"empty_response"');
+  });
+
+  test("recovers from the known Lite search rejection without disabling later requests", async () => {
+    const requests: any[] = [];
+    const deps = dependencies();
+    deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        requests.push({
+          body: structuredClone(upstreamRequest.body),
+          sendResponsesLiteHeader: upstreamRequest.sendResponsesLiteHeader,
+        });
+        if (upstreamRequest.body.tools) {
+          throw new AppError(
+            "unsupported_value: additional_tools cannot be combined with hosted web_search on Responses Lite",
+            400,
+            "invalid_request_error",
+          );
+        }
+        return successfulSse();
+      },
+    };
+    const handler = createRequestHandler(deps);
+    for (const content of ["first", "second"]) {
+      const response = await handler(request("/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "ccl-gpt-5.5",
+          input: [{ role: "user", content }],
+          stream: false,
+        }),
+      }));
+      expect(response.status).toBe(200);
+    }
+    expect(requests).toHaveLength(4);
+    expect(requests[0].body.tools).toEqual([{ type: "web_search", external_web_access: true }]);
+    expect(requests[0].sendResponsesLiteHeader).toBeFalse();
+    expect(requests[1].body.tools).toBeUndefined();
+    expect(requests[1].sendResponsesLiteHeader).toBeTrue();
+    expect(requests[2].body.tools).toEqual([{ type: "web_search", external_web_access: true }]);
+    expect(requests[2].sendResponsesLiteHeader).toBeFalse();
+    expect(requests[3].body.tools).toBeUndefined();
+    expect(requests[3].sendResponsesLiteHeader).toBeTrue();
+  });
+
+  test("recovers from the known Lite search rejection delivered over the event stream", async () => {
+    const requests: any[] = [];
+    const deps = dependencies();
+    deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        requests.push({
+          body: structuredClone(upstreamRequest.body),
+          sendResponsesLiteHeader: upstreamRequest.sendResponsesLiteHeader,
+        });
+        return requests.length === 1
+          ? upstreamSse([{
+            type: "response.failed",
+            response: {
+              error: {
+                status: 400,
+                code: "unsupported_value",
+                message: "X-OpenAI-Internal-Codex-Responses-Lite only supports function tools",
+              },
+            },
+          }])
+          : upstreamSse([
+            { type: "response.output_text.delta", item_id: "m1", delta: "recovered" },
+            { type: "response.completed", response: { status: "completed" } },
+          ]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "ccl-gpt-5.5", input: [{ role: "user", content: "search" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(requests).toHaveLength(2);
+    expect(requests[0].sendResponsesLiteHeader).toBeFalse();
+    expect(requests[1].body.tools).toBeUndefined();
+    expect(requests[1].sendResponsesLiteHeader).toBeTrue();
+    expect(text).toContain("recovered");
+    expect(text).not.toContain('"error"');
+  });
+
+  test("does not remove explicit search or retry unrelated Lite 400s", async () => {
+    for (const body of [
+      {
+        model: "ccl-gpt-5.5",
+        input: [{ role: "user", content: "search" }],
+        tools: [{ type: "web_search", search_context_size: "high" }],
+      },
+      {
+        model: "ccl-gpt-5.5",
+        input: [{ role: "user", content: "search" }],
+        error: "Responses Lite does not support temperature",
+      },
+    ]) {
+      let calls = 0;
+      const deps = dependencies();
+      deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
+      deps.upstream = {
+        start: async () => {
+          calls += 1;
+          throw new AppError(
+            body.tools ? "additional_tools cannot be combined with hosted web_search" : body.error,
+            400,
+            "invalid_request_error",
+          );
+        },
+      };
+      const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({ ...body, error: undefined, stream: false }),
+      }));
+      expect(response.status).toBe(400);
+      expect(calls).toBe(1);
+    }
+  });
+
+  test("search fallback clears only sticky routing state", async () => {
+    const state = new ConversationStateStore();
+    let clearedReplay = 0;
+    let clearedTurnState = 0;
+    state.clear = () => { clearedReplay += 1; };
+    state.clearTurnState = () => { clearedTurnState += 1; };
+    let calls = 0;
+    const deps = dependencies();
+    deps.state = state;
+    deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
+    deps.upstream = {
+      start: async () => {
+        calls += 1;
+        if (calls === 1) {
+          throw new AppError(
+            "unsupported_value: additional_tools cannot be combined with hosted web_search on Responses Lite",
+            400,
+            "invalid_request_error",
+          );
+        }
+        return successfulSse();
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ model: "ccl-gpt-5.5", input: [{ role: "user", content: "search" }], stream: false }),
+    }));
+    expect(response.status).toBe(200);
+    expect(clearedTurnState).toBe(1);
+    expect(clearedReplay).toBe(0);
+  });
+
+  test("the native-search kill switch preserves explicit client search", async () => {
+    const bodies: any[] = [];
+    const deps = dependencies();
+    deps.config.nativeWebSearch = false;
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        bodies.push(structuredClone(upstreamRequest.body));
+        return successfulSse();
+      },
+    };
+    const handler = createRequestHandler(deps);
+    for (const tools of [undefined, [{ type: "web_search", search_context_size: "high" }]]) {
+      const response = await handler(request("/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify({
+          model: "ccl-gpt-5.5",
+          input: [{ role: "user", content: "search" }],
+          ...(tools ? { tools } : {}),
+          stream: false,
+        }),
+      }));
+      expect(response.status).toBe(200);
+    }
+    expect(bodies[0].tools).toBeUndefined();
+    expect(bodies[1].tools).toEqual([{ type: "web_search", search_context_size: "high" }]);
   });
 
   test("repairs streamed invalid reasoning and clears sticky state before retry", async () => {
@@ -168,13 +486,58 @@ describe("HTTP boundary", () => {
     expect(text).toContain("server_overloaded");
   });
 
+  test("threads websocket quota into diagnostics and the final streamed 429", async () => {
+    const observed: any[] = [];
+    const now = Date.now();
+    const snapshot = {
+      limitName: "codex",
+      primary: { usedPercent: 94, windowMinutes: 300, resetsAt: Math.floor(now / 1_000) + 3_600 },
+      observedAt: now,
+    };
+    const deps = dependencies();
+    deps.onRateLimits = (value) => observed.push(value);
+    deps.upstream = {
+      start: async () => {
+        return upstreamSse([
+          {
+            type: "codex.rate_limits",
+            limit_name: snapshot.limitName,
+            rate_limits: {
+              primary: {
+                used_percent: snapshot.primary.usedPercent,
+                window_minutes: snapshot.primary.windowMinutes,
+                reset_at: snapshot.primary.resetsAt,
+              },
+            },
+          },
+          { type: "response.output_text.delta", item_id: "m1", delta: "partial" },
+          {
+            type: "response.failed",
+            response: { error: { status: 429, code: "rate_limit_exceeded", message: "usage limit reached" } },
+          },
+        ]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(observed).toHaveLength(1);
+    expect(observed[0].limitName).toBe("codex");
+    expect(observed[0].primary).toEqual(snapshot.primary);
+    expect(observed[0].observedAt).toBeGreaterThanOrEqual(now);
+    expect(text).toContain("partial");
+    expect(text).toContain("usage limit reached (codex primary limit 94% used, resets ");
+  });
+
   test("prioritizes explicit cache identity and forwards host attestation", async () => {
     let captured: any;
     const deps = dependencies();
     deps.upstream = {
       start: async (upstreamRequest) => {
         captured = upstreamRequest;
-        return upstreamSse([{ type: "response.completed", response: { status: "completed" } }]);
+        return successfulSse();
       },
     };
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
@@ -202,7 +565,7 @@ describe("HTTP boundary", () => {
     deps.upstream = {
       start: async (upstreamRequest) => {
         captured = upstreamRequest;
-        return upstreamSse([{ type: "response.completed", response: { status: "completed" } }]);
+        return successfulSse();
       },
     };
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
@@ -220,7 +583,7 @@ describe("HTTP boundary", () => {
     deps.upstream = {
       start: async (upstreamRequest) => {
         keys.push(upstreamRequest.promptCacheKey);
-        return upstreamSse([{ type: "response.completed", response: { status: "completed" } }]);
+        return successfulSse();
       },
     };
     const handler = createRequestHandler(deps);
@@ -279,7 +642,9 @@ describe("HTTP boundary", () => {
 
   test("preserves reasoning and sticky routing across a complete tool loop", async () => {
     const requests: any[] = [];
+    const snapshots: any[] = [];
     const deps = dependencies();
+    deps.onResponse = (snapshot) => snapshots.push(snapshot);
     deps.upstream = {
       start: async (upstreamRequest) => {
         requests.push(upstreamRequest);
@@ -346,6 +711,7 @@ describe("HTTP boundary", () => {
     expect(requests[1].body.input.map((item: any) => item.type)).toEqual([
       "message", "reasoning", "function_call", "function_call_output",
     ]);
+    expect(snapshots[1]).toMatchObject({ replayedReasoningItems: 1, clientToolResults: 1 });
 
     const third = await handler(request("/v1/chat/completions", {
       method: "POST",
@@ -365,6 +731,7 @@ describe("HTTP boundary", () => {
     }));
     await third.text();
     expect(requests[2].turnState).toBeNull();
+    expect(snapshots[2]).toMatchObject({ replayedReasoningItems: 2, clientToolResults: 0 });
     expect(requests[2].body.input.map((item: any) => item.type)).toEqual([
       "message", "reasoning", "function_call", "function_call_output", "reasoning", "message", "message",
     ]);

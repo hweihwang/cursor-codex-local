@@ -14,6 +14,9 @@ const REASONING_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 const REASONING_CONTEXTS = new Set(["auto", "current_turn", "all_turns"]);
 const BUILT_IN_TOOL_TYPES = new Set(["web_search", "tool_search"]);
 const MAX_CLIENT_METADATA_HEADER_BYTES = 32 * 1024;
+const CURSOR_TERMINAL_TOOL = "run_terminal_command_v2";
+const CURSOR_TERMINAL_NOTIFICATION_GUIDANCE =
+  "For notify_on_output, omit it unless needed; when present, pattern must be non-empty and RE2-compatible (no lookaround or backreferences).";
 
 export interface NormalizeOptions {
   installationId: string;
@@ -21,6 +24,7 @@ export interface NormalizeOptions {
   defaultReasoningEffort: ReasoningEffort | null;
   models?: readonly PublishedModel[];
   conversationIdentity?: string | null;
+  injectNativeWebSearch?: boolean;
 }
 
 export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): NormalizedRequest {
@@ -39,7 +43,14 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
   const selectedModel = selectedVariant?.model;
   const upstreamModel = selectedModel?.slug ?? resolveUpstreamModel(selectedPublicModel);
   const toolNames = new IdentifierMap(normalizeToolName);
-  const tools = addNativeWebSearch(normalizeTools(raw.tools, toolNames), selectedModel);
+  const permitsInjectedTools = raw.tool_choice !== "none"
+    && !(Array.isArray(raw.tools) && raw.tools.length === 0);
+  const nativeWebSearch = addNativeWebSearch(
+    normalizeTools(raw.tools, toolNames),
+    selectedModel,
+    options.injectNativeWebSearch !== false && permitsInjectedTools,
+  );
+  const tools = nativeWebSearch.tools;
 
   const out: JsonObject = {};
   if (directResponses) {
@@ -152,6 +163,7 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     reverseToolNames: toolNames.reverseMappings(),
     useResponsesLite: selectedModel?.useResponsesLite === true,
     sendResponsesLiteHeader: selectedModel?.useResponsesLite === true && hostedTools.length === 0,
+    injectedWebSearch: nativeWebSearch.injected,
   };
 }
 
@@ -183,6 +195,9 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
         parameters: asObject(source.parameters) ?? { type: "object", properties: {} },
       };
       if (typeof source.description === "string") flattened.description = source.description;
+      if (source.name === CURSOR_TERMINAL_TOOL) {
+        flattened.description = `${typeof flattened.description === "string" ? `${flattened.description.trim()} ` : ""}${CURSOR_TERMINAL_NOTIFICATION_GUIDANCE}`;
+      }
       if (typeof source.strict === "boolean") flattened.strict = source.strict;
       output.push(flattened);
       continue;
@@ -246,9 +261,15 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
   return output;
 }
 
-function addNativeWebSearch(tools: JsonObject[], model: PublishedModel | undefined): JsonObject[] {
-  if (!model?.supportsWebSearch || tools.some((tool) => tool.type === "web_search")) return tools;
-  return [{ type: "web_search", external_web_access: true }, ...tools];
+function addNativeWebSearch(
+  tools: JsonObject[],
+  model: PublishedModel | undefined,
+  enabled: boolean,
+): { tools: JsonObject[]; injected: boolean } {
+  if (!enabled || !model?.supportsWebSearch || tools.some((tool) => tool.type === "web_search")) {
+    return { tools, injected: false };
+  }
+  return { tools: [{ type: "web_search", external_web_access: true }, ...tools], injected: true };
 }
 
 function normalizeToolChoice(raw: unknown, toolNames: IdentifierMap): unknown {
