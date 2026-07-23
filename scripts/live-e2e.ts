@@ -23,6 +23,7 @@ interface RecordShape {
   sessionId: string | null;
   turnId: string | null;
   toolChoice: unknown;
+  reasoningEffort: string | null;
   reasoningSummary: string | null;
   responsesLiteHeader: boolean;
   liveWebSearch: boolean;
@@ -95,6 +96,7 @@ const recording: UpstreamTransport = {
       sessionId: typeof metadata?.session_id === "string" ? metadata.session_id : null,
       turnId: typeof metadata?.turn_id === "string" ? metadata.turn_id : null,
       toolChoice: request.body.tool_choice,
+      reasoningEffort: typeof reasoning?.effort === "string" ? reasoning.effort : null,
       reasoningSummary: typeof reasoning?.summary === "string" ? reasoning.summary : null,
       responsesLiteHeader: request.sendResponsesLiteHeader === true,
       liveWebSearch: hostedTools.some((tool) => tool.type === "web_search" && tool.external_web_access === true),
@@ -147,8 +149,6 @@ const recording: UpstreamTransport = {
 const models = await loadModels();
 const model = models.find((item) => item.slug === "gpt-5.6-sol");
 if (!model) throw new Error("gpt-5.6-sol is unavailable");
-const legacyModel = models.find((item) => item.slug === "gpt-5.5");
-if (!legacyModel) throw new Error("gpt-5.5 is unavailable");
 let latestRateLimit: RateLimitSnapshot | null = null;
 const responseTelemetry: ResponseTelemetry[] = [];
 const handler = createRequestHandler({
@@ -349,16 +349,6 @@ const mediaSecond = await call({
 });
 assert(mediaSecond.content.trim() === "MEDIA_OK", `multimodal tool output did not round-trip (${JSON.stringify(mediaSecond.content)})`);
 
-const legacy = await call({
-  model: legacyModel.publicId,
-  prompt_cache_key: `${user}-legacy-cache`,
-  reasoning: { effort: "low", summary: "auto" },
-  prompt_cache_options: { mode: "implicit", ttl: "30m" },
-  stream: true,
-  messages: [{ role: "user", content: "Reply with LEGACY_OK only." }],
-});
-assert(legacy.content.trim() === "LEGACY_OK", `legacy cache request was not exactly LEGACY_OK (${JSON.stringify(legacy.content)})`);
-
 const httpCacheProbeKey = `${user}-http-cache-probe`;
 const cachePrefix = Array(256).fill("alpha beta gamma delta epsilon zeta eta theta").join(" ");
 const httpCacheWarm = await call({
@@ -396,6 +386,18 @@ const nativeSearch = await call({
   client_metadata: { native_search: true, probe_number: 1 },
   reasoning: { effort: "low" },
   tool_choice: "required",
+  tools: [{
+    type: "function",
+    function: {
+      name: "WebSearch",
+      description: "Cursor client search; the bridge must suppress this declaration.",
+      parameters: {
+        type: "object",
+        properties: { search_term: { type: "string" } },
+        required: ["search_term"],
+      },
+    },
+  }],
   stream: true,
   messages: [{
     role: "user",
@@ -443,23 +445,23 @@ assert(websocketNext.content.trim() === "WS_NEXT", `websocket continuation was n
 const websocketProbeSends = [...websocketProbe.websocketSends, ...websocketNext.websocketSends];
 
 const logicalRecords = [
-  first, second, third, builtins, custom, mediaFirst, mediaSecond, legacy,
+  first, second, third, builtins, custom, mediaFirst, mediaSecond,
   httpCacheWarm, httpCacheHit, nativeSearch, websocketProbe, websocketNext,
 ].map((result) => {
   const record = result.records.at(-1);
   if (!record) throw new Error("logical live call made no upstream attempt");
   return record;
 });
-assert(logicalRecords.length === 13, "unexpected logical call count");
+assert(logicalRecords.length === 12, "unexpected logical call count");
 assert(logicalRecords.slice(0, 7).every((record) => record.promptCacheOptions && record.streamOptions), "cache or stream options were not preserved");
 assert(logicalRecords.slice(0, 7).every((record) => record.transport === "websocket"), `implicit cache options blocked WebSocket transport (${JSON.stringify(logicalRecords.slice(0, 7))})`);
-assert(!logicalRecords[7]!.promptCacheOptions, "unsupported legacy implicit cache options reached upstream");
-assert(logicalRecords.slice(8, 10).every((record) => record.promptCacheOptions && record.transport === "http"), "dedicated HTTP cache probes did not preserve modern cache options");
-assert(logicalRecords.slice(10).every((record) => record.transport === "websocket"), `websocket transport fell back to HTTP (${JSON.stringify(logicalRecords.slice(10))})`);
-assert(logicalRecords[10]!.toolTypes[0] === "web_search", "native web search was not injected");
-assert(logicalRecords[10]!.liveWebSearch, "native web search was not configured for live OpenAI access");
-assert(!logicalRecords[10]!.responsesLiteHeader, "Responses Lite header blocked hosted native web search");
-assert(logicalRecords[10]!.reasoningSummary === "concise", "omitted reasoning summary did not default to concise");
+assert(logicalRecords.every((record) => record.reasoningEffort === "max"), "a live request escaped max reasoning");
+assert(logicalRecords.slice(7, 9).every((record) => record.promptCacheOptions && record.transport === "http"), "dedicated HTTP cache probes did not preserve modern cache options");
+assert(logicalRecords.slice(9).every((record) => record.transport === "websocket"), `websocket transport fell back to HTTP (${JSON.stringify(logicalRecords.slice(9))})`);
+assert(logicalRecords[9]!.toolTypes.join(",") === "web_search", "Cursor WebSearch was not replaced by native web search");
+assert(logicalRecords[9]!.liveWebSearch, "native web search was not configured for live OpenAI access");
+assert(!logicalRecords[9]!.responsesLiteHeader, "Responses Lite header blocked hosted native web search");
+assert(logicalRecords[9]!.reasoningSummary === "concise", "omitted reasoning summary did not default to concise");
 assert(websocketProbe.websocketSends.length > 0, "first websocket probe made no websocket request");
 assert(websocketProbe.websocketSends.every((send) => !send.previousResponseId), "first websocket request unexpectedly continued another response");
 assert(
@@ -493,6 +495,9 @@ assert(responseTelemetry.some((snapshot) => snapshot.output.clientToolCalls > 0)
 assert(responseTelemetry.some((snapshot) => snapshot.clientToolResults > 0), "response telemetry missed returned client tool results");
 assert(responseTelemetry.some((snapshot) => snapshot.replayedReasoningItems > 0), "response telemetry missed encrypted reasoning replay");
 assert(responseTelemetry.some((snapshot) => snapshot.output.webSearchCalls > 0), "response telemetry missed native web search");
+assert(responseTelemetry.every((snapshot) => snapshot.reasoningEffort === "max"), "response telemetry found a non-max request");
+assert(responseTelemetry.some((snapshot) => snapshot.suppressedClientWebSearchTools > 0), "response telemetry missed suppressed Cursor search");
+assert(responseTelemetry.some((snapshot) => snapshot.output.urlCitations > 0), "response telemetry missed URL citations");
 
 process.stdout.write(`${JSON.stringify({
   logicalCalls: logicalRecords.length,
@@ -503,7 +508,7 @@ process.stdout.write(`${JSON.stringify({
   cacheControlsPreserved: logicalRecords.slice(0, 7).every((record) => record.promptCacheOptions && record.streamOptions),
   cacheControlBackendMode: cacheControlsAccepted ? "native" : "implicit-key-fallback",
   cacheReadTokens,
-  legacyImplicitCacheNormalized: !logicalRecords[7]!.promptCacheOptions,
+  maxReasoningOnly: logicalRecords.every((record) => record.reasoningEffort === "max"),
   turnStateAvailable: logicalRecords[0]!.responseTurnState,
   encryptedReasoningExposed: first.responseItems.some((item) => item.type === "reasoning" && typeof item.encrypted_content === "string"),
   summaryVisible: first.reasoning.length > 0 || second.reasoning.length > 0,
@@ -515,9 +520,10 @@ process.stdout.write(`${JSON.stringify({
   multimodalToolOutputExact: mediaSecond.content.trim() === "MEDIA_OK",
   nativeWebSearch: nativeSearch.responseItems.some((item) => item.type === "web_search_call"),
   nativeWebSearchCitation: nativeSearch.annotations.some((annotation) => annotation.type === "url_citation"),
-  nativeWebSearchLive: logicalRecords[10]!.liveWebSearch,
+  nativeWebSearchLive: logicalRecords[9]!.liveWebSearch,
+  cursorWebSearchSuppressed: responseTelemetry.some((snapshot) => snapshot.suppressedClientWebSearchTools > 0),
   cursorCacheOptionsWebsocket: logicalRecords.slice(0, 7).every((record) => record.transport === "websocket"),
-  websocketTransport: logicalRecords.slice(11).every((record) => record.transport === "websocket"),
+  websocketTransport: logicalRecords.slice(10).every((record) => record.transport === "websocket"),
   websocketContinuation: websocketNext.websocketSends.some((send) => send.previousResponseId && send.inputCount === 1),
   rateLimitObserved: records.some((record) => record.rateLimitObserved),
   rateLimitRuntimeCallback: latestRateLimit !== null,
@@ -530,6 +536,7 @@ process.stdout.write(`${JSON.stringify({
     toolResults: responseTelemetry.reduce((total, snapshot) => total + snapshot.clientToolResults, 0),
     reasoningReplay: responseTelemetry.reduce((total, snapshot) => total + snapshot.replayedReasoningItems, 0),
     webSearchCalls: responseTelemetry.reduce((total, snapshot) => total + snapshot.output.webSearchCalls, 0),
+    urlCitations: responseTelemetry.reduce((total, snapshot) => total + snapshot.output.urlCitations, 0),
   },
 })}\n`);
 actual.close();

@@ -280,8 +280,26 @@ describe("Codex upstream", () => {
     expect(bodies.map((body) => !!body.prompt_cache_options)).toEqual([true, false, false]);
     expect(bodies.every((body) => body.prompt_cache_key === "conversation")).toBeTrue();
     expect(diagnostics).toEqual([
-      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLiteHeader: false, turnStateReused: false },
-      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLiteHeader: false, turnStateReused: false },
+      {
+        transport: "http",
+        cacheMode: "key-only",
+        cacheFallback: true,
+        responsesLiteHeader: false,
+        turnStateReused: false,
+        previousResponseReused: false,
+        websocketContinuation: null,
+        httpFallbackReason: "websocket_disabled",
+      },
+      {
+        transport: "http",
+        cacheMode: "key-only",
+        cacheFallback: true,
+        responsesLiteHeader: false,
+        turnStateReused: false,
+        previousResponseReused: false,
+        websocketContinuation: null,
+        httpFallbackReason: "websocket_disabled",
+      },
     ]);
   });
 

@@ -27,8 +27,8 @@ function dependencies(responseFactory = () => upstreamSse([
       host: "127.0.0.1",
       port: 0,
       tunnel: false,
-      defaultModel: "ccl-gpt-5.5",
-      defaultReasoningEffort: "high",
+      defaultModel: "ccl-gpt-5.6-sol-max",
+      defaultReasoningEffort: "max",
       nativeWebSearch: true,
       verbose: false,
     },
@@ -37,11 +37,11 @@ function dependencies(responseFactory = () => upstreamSse([
     installationId: "11111111-1111-4111-8111-111111111111",
     instanceNonce: "test-instance",
     models: [{
-      slug: "gpt-5.5",
-      publicId: "ccl-gpt-5.5",
+      slug: "gpt-5.6-sol",
+      publicId: "ccl-gpt-5.6-sol",
       displayName: "GPT",
-      defaultReasoningEffort: "high",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh"],
+      defaultReasoningEffort: "low",
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
       useResponsesLite: false,
       supportsParallelToolCalls: true,
       supportsPriority: true,
@@ -81,18 +81,50 @@ describe("HTTP boundary", () => {
     const response = await createRequestHandler(dependencies())(request("/v1/models"));
     expect(response.status).toBe(200);
     expect((await response.json() as any).data.map((model: any) => model.id)).toEqual([
-      "ccl-gpt-5.5",
-      "ccl-gpt-5.5-low",
-      "ccl-gpt-5.5-medium",
-      "ccl-gpt-5.5-high",
-      "ccl-gpt-5.5-xhigh",
+      "ccl-gpt-5.6-sol-max",
     ]);
+  });
+
+  test("forces hidden base-model requests to max and rejects every other model", async () => {
+    const bodies: any[] = [];
+    const deps = dependencies();
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        bodies.push(structuredClone(upstreamRequest.body));
+        return successfulSse();
+      },
+    };
+    const handler = createRequestHandler(deps);
+    const accepted = await handler(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "ccl-gpt-5.6-sol",
+        input: [{ role: "user", content: "hi" }],
+        stream: false,
+      }),
+    }));
+    expect(accepted.status).toBe(200);
+    expect(bodies[0].model).toBe("gpt-5.6-sol");
+    expect(bodies[0].reasoning.effort).toBe("max");
+    expect((await accepted.json() as any).model).toBe("ccl-gpt-5.6-sol-max");
+
+    const rejected = await handler(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "ccl-gpt-5.6-sol-high",
+        input: [{ role: "user", content: "hi" }],
+        stream: false,
+      }),
+    }));
+    expect(rejected.status).toBe(400);
+    expect((await rejected.json() as any).error.code).toBe("model_not_found");
+    expect(bodies).toHaveLength(1);
   });
 
   test("streams mapped Chat chunks and a terminal marker", async () => {
     const response = await createRequestHandler(dependencies())(request("/v1/chat/completions", {
       method: "POST",
-      body: JSON.stringify({ model: "ccl-gpt-5.5", input: [{ role: "user", content: "hi" }], stream: true }),
+      body: JSON.stringify({ model: "ccl-gpt-5.6-sol", input: [{ role: "user", content: "hi" }], stream: true }),
     }));
     const text = await response.text();
     expect(response.headers.get("access-control-allow-origin")).toBeNull();
@@ -103,16 +135,21 @@ describe("HTTP boundary", () => {
 
   test("reports safe real-response cache, reasoning, tool, and transport telemetry", async () => {
     const snapshots: any[] = [];
+    const upstreamBodies: any[] = [];
     const deps = dependencies();
     deps.onResponse = (snapshot) => snapshots.push(snapshot);
     deps.upstream = {
       start: async (upstreamRequest) => {
+        upstreamBodies.push(structuredClone(upstreamRequest.body));
         upstreamRequest.onDiagnostics?.({
           transport: "websocket",
           cacheMode: "key-only",
           cacheFallback: false,
           responsesLiteHeader: false,
           turnStateReused: false,
+          previousResponseReused: true,
+          websocketContinuation: "reused",
+          httpFallbackReason: null,
         });
         upstreamRequest.onTurnState?.("opaque-turn-state");
         return upstreamSse([
@@ -126,6 +163,16 @@ describe("HTTP boundary", () => {
             type: "response.output_item.done",
             output_index: 2,
             item: { type: "web_search_call", id: "ws_1", status: "completed" },
+          },
+          {
+            type: "response.output_text.annotation.added",
+            annotation: {
+              type: "url_citation",
+              url: "https://example.com/source",
+              title: "Source",
+              start_index: 0,
+              end_index: 4,
+            },
           },
           {
             type: "response.completed",
@@ -147,21 +194,36 @@ describe("HTTP boundary", () => {
       method: "POST",
       body: JSON.stringify({
         input: [{ role: "user", content: "inspect" }],
-        tools: [{ type: "function", name: "read_file", parameters: { type: "object" } }],
+        tools: [
+          { type: "function", name: "read_file", parameters: { type: "object" } },
+          { type: "function", name: "WebSearch", parameters: { type: "object" } },
+        ],
         stream: true,
       }),
     }));
     await response.text();
+    expect(upstreamBodies[0].tools).toEqual([
+      { type: "web_search", external_web_access: true },
+      { type: "function", name: "read_file", parameters: { type: "object" } },
+    ]);
     expect(snapshots).toHaveLength(1);
     expect(snapshots[0]).toMatchObject({
-      model: "ccl-gpt-5.5",
+      model: "ccl-gpt-5.6-sol-max",
+      upstreamModel: "gpt-5.6-sol",
+      reasoningEffort: "max",
       transport: "websocket",
+      previousResponseReused: true,
+      websocketContinuation: "reused",
       cacheMode: "key-only",
       cacheFallback: false,
       turnStateReused: false,
       turnStateReceived: true,
       replayedReasoningItems: 0,
       clientToolResults: 0,
+      nativeWebSearchAvailable: true,
+      nativeWebSearchInjected: true,
+      nativeWebSearchFallback: false,
+      suppressedClientWebSearchTools: 1,
       usage: {
         prompt_tokens: 100,
         prompt_tokens_details: { cached_tokens: 80, cache_write_tokens: 10 },
@@ -171,6 +233,7 @@ describe("HTTP boundary", () => {
         items: 3,
         clientToolCalls: 1,
         webSearchCalls: 1,
+        urlCitations: 1,
         reasoningItems: 1,
         encryptedReasoningItems: 1,
         reasoningSummaries: 1,
@@ -283,7 +346,7 @@ describe("HTTP boundary", () => {
       const response = await handler(request("/v1/chat/completions", {
         method: "POST",
         body: JSON.stringify({
-          model: "ccl-gpt-5.5",
+          model: "ccl-gpt-5.6-sol-max",
           input: [{ role: "user", content }],
           stream: false,
         }),
@@ -330,7 +393,7 @@ describe("HTTP boundary", () => {
     };
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
       method: "POST",
-      body: JSON.stringify({ model: "ccl-gpt-5.5", input: [{ role: "user", content: "search" }], stream: true }),
+      body: JSON.stringify({ model: "ccl-gpt-5.6-sol-max", input: [{ role: "user", content: "search" }], stream: true }),
     }));
     const text = await response.text();
     expect(requests).toHaveLength(2);
@@ -344,12 +407,12 @@ describe("HTTP boundary", () => {
   test("does not remove explicit search or retry unrelated Lite 400s", async () => {
     for (const body of [
       {
-        model: "ccl-gpt-5.5",
+        model: "ccl-gpt-5.6-sol-max",
         input: [{ role: "user", content: "search" }],
         tools: [{ type: "web_search", search_context_size: "high" }],
       },
       {
-        model: "ccl-gpt-5.5",
+        model: "ccl-gpt-5.6-sol-max",
         input: [{ role: "user", content: "search" }],
         error: "Responses Lite does not support temperature",
       },
@@ -401,7 +464,7 @@ describe("HTTP boundary", () => {
     };
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
       method: "POST",
-      body: JSON.stringify({ model: "ccl-gpt-5.5", input: [{ role: "user", content: "search" }], stream: false }),
+      body: JSON.stringify({ model: "ccl-gpt-5.6-sol-max", input: [{ role: "user", content: "search" }], stream: false }),
     }));
     expect(response.status).toBe(200);
     expect(clearedTurnState).toBe(1);
@@ -423,7 +486,7 @@ describe("HTTP boundary", () => {
       const response = await handler(request("/v1/chat/completions", {
         method: "POST",
         body: JSON.stringify({
-          model: "ccl-gpt-5.5",
+          model: "ccl-gpt-5.6-sol-max",
           input: [{ role: "user", content: "search" }],
           ...(tools ? { tools } : {}),
           stream: false,
@@ -683,7 +746,7 @@ describe("HTTP boundary", () => {
     const first = await handler(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({
-        model: "ccl-gpt-5.5",
+        model: "ccl-gpt-5.6-sol-max",
         user: "conversation",
         messages: [{ role: "user", content: "inspect" }],
         tools: [{ type: "function", function: { name: "read_file", parameters: { type: "object" } } }],
@@ -695,7 +758,7 @@ describe("HTTP boundary", () => {
     const second = await handler(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({
-        model: "ccl-gpt-5.5",
+        model: "ccl-gpt-5.6-sol-max",
         user: "conversation",
         messages: [
           { role: "user", content: "inspect" },
@@ -716,7 +779,7 @@ describe("HTTP boundary", () => {
     const third = await handler(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({
-        model: "ccl-gpt-5.5",
+        model: "ccl-gpt-5.6-sol-max",
         user: "conversation",
         messages: [
           { role: "user", content: "inspect" },

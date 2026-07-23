@@ -29,11 +29,17 @@ export interface ProxyRuntime {
   telemetry?: {
     lastResponse?: {
       observedAt: number;
+      reasoningEffort?: string | null;
       transport: "http" | "websocket" | null;
+      httpFallbackReason?: string | null;
+      previousResponseReused?: boolean;
+      websocketContinuation?: string | null;
       elapsedMs: number;
       firstOutputMs: number | null;
       replayedReasoningItems: number;
       clientToolResults: number;
+      nativeWebSearchFallback?: boolean;
+      suppressedClientWebSearchTools?: number;
       usage: {
         prompt_tokens: number;
         completion_tokens: number;
@@ -43,6 +49,7 @@ export interface ProxyRuntime {
       output: {
         clientToolCalls: number;
         webSearchCalls: number;
+        urlCitations?: number;
       };
     } | null;
   };
@@ -158,6 +165,13 @@ export function responseTelemetrySummary(runtime: ProxyRuntime | null, now: numb
   ) return null;
   const transport = response.transport === "websocket" ? "WS" : response.transport === "http" ? "HTTP" : "upstream";
   const details = [`Last Codex: ${transport}`, `${formatDuration(response.elapsedMs)} total`];
+  if (typeof response.reasoningEffort === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(response.reasoningEffort)) {
+    details.push(`${response.reasoningEffort} effort`);
+  }
+  if (response.previousResponseReused === true) details.push("WS continued");
+  if (response.transport === "http" && typeof response.httpFallbackReason === "string") {
+    details.push(`WS fallback: ${response.httpFallbackReason.replaceAll("_", " ")}`);
+  }
   if (Number.isFinite(response.firstOutputMs) && response.firstOutputMs! >= 0) {
     details.push(`${formatDuration(response.firstOutputMs!)} first output`);
   }
@@ -172,6 +186,11 @@ export function responseTelemetrySummary(runtime: ProxyRuntime | null, now: numb
   if (toolResults) details.push(`${toolResults} tool result${toolResults === 1 ? "" : "s"}`);
   const searches = validCount(response.output?.webSearchCalls);
   if (searches) details.push(`${searches} web search${searches === 1 ? "" : "es"}`);
+  const citations = validCount(response.output?.urlCitations);
+  if (citations) details.push(`${citations} citation${citations === 1 ? "" : "s"}`);
+  const suppressedSearch = validCount(response.suppressedClientWebSearchTools);
+  if (suppressedSearch) details.push("Cursor search blocked");
+  if (response.nativeWebSearchFallback === true) details.push("native search fallback");
   const replayed = validCount(response.replayedReasoningItems);
   if (replayed) details.push(`${replayed} reasoning replay${replayed === 1 ? "" : "s"}`);
   return details.join("; ");

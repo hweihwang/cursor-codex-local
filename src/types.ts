@@ -30,10 +30,19 @@ export interface RateLimitSnapshot {
   observedAt: number;
 }
 
+export type HttpFallbackReason = "websocket_disabled" | "incompatible_request" | "websocket_unavailable";
+export type WebSocketContinuation =
+  | "reused"
+  | "no_previous_response"
+  | "properties_changed"
+  | "context_shorter"
+  | "context_changed";
+
 export interface ResponseOutputTelemetry {
   items: number;
   clientToolCalls: number;
   webSearchCalls: number;
+  urlCitations: number;
   reasoningItems: number;
   encryptedReasoningItems: number;
   reasoningSummaries: number;
@@ -42,7 +51,12 @@ export interface ResponseOutputTelemetry {
 export interface ResponseTelemetry {
   observedAt: number;
   model: string;
+  upstreamModel: string;
+  reasoningEffort: string | null;
   transport: "http" | "websocket" | null;
+  httpFallbackReason: HttpFallbackReason | null;
+  previousResponseReused: boolean;
+  websocketContinuation: WebSocketContinuation | null;
   cacheMode: string | null;
   cacheFallback: boolean;
   responsesLiteHeader: boolean;
@@ -50,6 +64,10 @@ export interface ResponseTelemetry {
   turnStateReceived: boolean;
   replayedReasoningItems: number;
   clientToolResults: number;
+  nativeWebSearchAvailable: boolean;
+  nativeWebSearchInjected: boolean;
+  nativeWebSearchFallback: boolean;
+  suppressedClientWebSearchTools: number;
   elapsedMs: number;
   firstOutputMs: number | null;
   usage: Usage | null;
@@ -68,8 +86,12 @@ export interface RuntimeTelemetry {
   clientToolCalls: number;
   clientToolResults: number;
   webSearchCalls: number;
+  urlCitations: number;
+  nativeWebSearchFallbacks: number;
+  suppressedClientWebSearchTools: number;
   replayedReasoningItems: number;
   lastResponse: ResponseTelemetry | null;
+  recentResponses: ResponseTelemetry[];
 }
 
 export interface RuntimeState {
@@ -110,5 +132,7 @@ export interface NormalizedRequest {
   reverseToolNames: Map<string, string>;
   useResponsesLite: boolean;
   sendResponsesLiteHeader: boolean;
+  nativeWebSearchAvailable: boolean;
   injectedWebSearch: boolean;
+  suppressedClientWebSearchTools: number;
 }

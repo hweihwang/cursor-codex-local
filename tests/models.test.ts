@@ -2,7 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { loadModels, modelVariants, modelsResponse } from "../src/models.ts";
+import {
+  loadModels,
+  modelVariants,
+  modelsResponse,
+  resolvePublishedModelVariant,
+} from "../src/models.ts";
 
 const dirs: string[] = [];
 afterEach(async () => Promise.all(dirs.splice(0).map((dir) => rm(dir, { recursive: true, force: true }))));
@@ -14,8 +19,8 @@ describe("model discovery", () => {
     const path = join(dir, "models.json");
     await writeFile(path, JSON.stringify({ models: [
       {
-        slug: "gpt-current",
-        display_name: "GPT Current",
+        slug: "gpt-5.6-sol",
+        display_name: "GPT-5.6-Sol",
         visibility: "list",
         default_reasoning_level: "ultra",
         supported_reasoning_levels: [{ effort: "high" }, { effort: "max" }, { effort: "ultra" }, { effort: "future_effort" }],
@@ -29,14 +34,20 @@ describe("model discovery", () => {
         support_verbosity: true,
         default_verbosity: "high",
       },
+      {
+        slug: "gpt-other",
+        display_name: "GPT Other",
+        visibility: "list",
+        supported_reasoning_levels: [{ effort: "max" }],
+      },
       { slug: "gpt-hidden", visibility: "hide" },
       { slug: "gpt-internal", visibility: "none" },
     ] }));
     const models = await loadModels(path);
-    expect(models).toEqual([{
-      slug: "gpt-current",
-      publicId: "ccl-gpt-current",
-      displayName: "GPT Current (Codex Local)",
+    expect(models[0]).toEqual({
+      slug: "gpt-5.6-sol",
+      publicId: "ccl-gpt-5.6-sol",
+      displayName: "GPT-5.6-Sol (Codex Local)",
       defaultReasoningEffort: "ultra",
       supportedReasoningEfforts: ["high", "max", "ultra", "future_effort"],
       useResponsesLite: true,
@@ -48,16 +59,17 @@ describe("model discovery", () => {
       supportsReasoningSummary: false,
       supportVerbosity: true,
       defaultVerbosity: "high",
-    }]);
+    });
+    expect(models.map((model) => model.slug)).toEqual(["gpt-5.6-sol", "gpt-other"]);
     expect(modelVariants(models).map((variant) => [variant.publicId, variant.reasoningEffort])).toEqual([
-      ["ccl-gpt-current", null],
-      ["ccl-gpt-current-high", "high"],
-      ["ccl-gpt-current-max", "max"],
+      ["ccl-gpt-5.6-sol-max", "max"],
     ]);
     expect((modelsResponse(models).data as any[]).map((model) => model.id)).toEqual([
-      "ccl-gpt-current",
-      "ccl-gpt-current-high",
-      "ccl-gpt-current-max",
+      "ccl-gpt-5.6-sol-max",
     ]);
+    for (const alias of ["ccl-gpt-5.6-sol-max", "ccl-gpt-5.6-sol", "gpt-5.6-sol", "ccl/gpt-5.6-sol"]) {
+      expect(resolvePublishedModelVariant(alias, models)?.reasoningEffort).toBe("max");
+    }
+    expect(resolvePublishedModelVariant("ccl-gpt-other", models)).toBeUndefined();
   });
 });

@@ -6,6 +6,7 @@ import {
   commitInstallation,
   installLaunchAgent,
   persistentRunArguments,
+  persistentRunArgumentsFromProgramArguments,
   rollbackInstallation,
   type InstallLaunchAgentOptions,
 } from "../scripts/activation.ts";
@@ -116,6 +117,15 @@ describe("release transactions", () => {
     ]);
     expect(() => persistentRunArguments(["--model"])).toThrow("--model requires a value");
     expect(() => persistentRunArguments(["--unknown"])).toThrow("unsupported activation option");
+    expect(persistentRunArgumentsFromProgramArguments([
+      "/old/cursor-codex-local",
+      "--tunnel-id", "id",
+      "--tunnel-url", "https://example.com",
+    ])).toEqual([
+      "--tunnel-id", "id",
+      "--tunnel-url", "https://example.com",
+    ]);
+    expect(persistentRunArgumentsFromProgramArguments({ ProgramArguments: [] })).toEqual([]);
   });
 });
 

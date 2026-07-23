@@ -6,6 +6,7 @@ import {
   commitInstallation,
   installLaunchAgent,
   persistentRunArguments,
+  persistentRunArgumentsFromProgramArguments,
   rollbackInstallation,
   type LaunchAgentTransaction,
 } from "./activation.ts";
@@ -29,7 +30,9 @@ export async function activate(args = process.argv.slice(2)): Promise<void> {
   if (process.platform !== "darwin") throw new Error("activation currently supports macOS only");
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error("activation requires a per-user launchd domain");
-  const persistentArgs = persistentRunArguments(args);
+  const persistentArgs = args.length > 0
+    ? persistentRunArguments(args)
+    : await existingPersistentRunArguments(launchAgentPath);
   await run([process.execPath, "run", join(root, "scripts", "build.ts")], { cwd: root });
   const manifest = parseBuildManifest(await readJson(join(dist, "build.json")));
   if (!manifest) throw new Error("build manifest is missing or invalid");
@@ -167,6 +170,20 @@ async function run(command: string[], options: { cwd?: string } = {}): Promise<v
 async function runResult(command: string[]): Promise<number> {
   const result = Bun.spawn(command, { stdout: "ignore", stderr: "ignore" });
   return result.exited;
+}
+
+async function existingPersistentRunArguments(path: string): Promise<string[]> {
+  const child = Bun.spawn(
+    ["/usr/bin/plutil", "-extract", "ProgramArguments", "json", "-o", "-", path],
+    { stdout: "pipe", stderr: "ignore" },
+  );
+  const output = await new Response(child.stdout).text();
+  if (await child.exited !== 0) return [];
+  try {
+    return persistentRunArgumentsFromProgramArguments(JSON.parse(output) as unknown);
+  } catch (error) {
+    throw new Error(`existing launch arguments are invalid: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 function processAlive(pid: number): boolean {

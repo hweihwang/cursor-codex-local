@@ -58,11 +58,16 @@ export class Logger {
     cacheFallback: boolean;
     responsesLiteHeader: boolean;
     turnStateReused: boolean;
+    previousResponseReused: boolean;
+    websocketContinuation: string | null;
+    httpFallbackReason: string | null;
   }): void {
     if (!this.verboseEnabled) return;
     this.verbose(
       `upstream transport=${diagnostics.transport} responses_lite_header=${diagnostics.responsesLiteHeader} cache=${safeLabel(diagnostics.cacheMode)}`
-      + ` cache_fallback=${diagnostics.cacheFallback} turn_state_reused=${diagnostics.turnStateReused}`,
+      + ` cache_fallback=${diagnostics.cacheFallback} turn_state_reused=${diagnostics.turnStateReused}`
+      + ` previous_response_reused=${diagnostics.previousResponseReused}`
+      + ` websocket_continuation=${safeLabel(diagnostics.websocketContinuation)} http_fallback=${safeLabel(diagnostics.httpFallbackReason)}`,
     );
   }
 

@@ -163,23 +163,27 @@ describe("Cursor helper coordination", () => {
       telemetry: {
         lastResponse: {
           observedAt: now,
+          reasoningEffort: "max",
           transport: "websocket" as const,
+          previousResponseReused: true,
           elapsedMs: 8_050,
           firstOutputMs: 2_040,
           replayedReasoningItems: 1,
           clientToolResults: 2,
+          suppressedClientWebSearchTools: 1,
           usage: {
             prompt_tokens: 100,
             completion_tokens: 20,
             prompt_tokens_details: { cached_tokens: 80 },
             completion_tokens_details: { reasoning_tokens: 12 },
           },
-          output: { clientToolCalls: 2, webSearchCalls: 1 },
+          output: { clientToolCalls: 2, webSearchCalls: 1, urlCitations: 1 },
         },
       },
     };
     expect(responseTelemetrySummary(runtime, now)).toBe(
-      "Last Codex: WS; 8.1s total; 2s first output; 80/100 cached; 12 reasoning; 2 tool calls; 2 tool results; 1 web search; 1 reasoning replay",
+      "Last Codex: WS; 8.1s total; max effort; WS continued; 2s first output; 80/100 cached; 12 reasoning;"
+      + " 2 tool calls; 2 tool results; 1 web search; 1 citation; Cursor search blocked; 1 reasoning replay",
     );
     expect(responseTelemetrySummary({
       ...runtime,

@@ -8,7 +8,13 @@ import { CursorApiModeFallback } from "./cursor-api-mode.ts";
 import { acquireProcessLock } from "./process-lock.ts";
 import { installationId } from "./installation.ts";
 import { Logger } from "./log.ts";
-import { loadModels, modelVariants } from "./models.ts";
+import {
+  loadModels,
+  MAX_MODEL_PUBLIC_ID,
+  MAX_MODEL_REASONING_EFFORT,
+  modelVariants,
+  resolvePublishedModelVariant,
+} from "./models.ts";
 import { RuntimeHeartbeat } from "./runtime.ts";
 import { ProxyKeyStore } from "./security/keychain.ts";
 import { startServer } from "./server.ts";
@@ -86,7 +92,18 @@ async function run(config: AppConfig): Promise<void> {
       loadModels(),
     ]);
     void authSnapshot;
-    if (!config.defaultModel) config.defaultModel = models[0]?.publicId ?? "ccl-gpt-5.5";
+    const publishedModel = modelVariants(models)[0];
+    if (!publishedModel) {
+      throw new Error(`${MAX_MODEL_PUBLIC_ID} is unavailable in the Codex model cache`);
+    }
+    if (config.defaultModel && !resolvePublishedModelVariant(config.defaultModel, models)) {
+      throw new Error(`--model must resolve to ${MAX_MODEL_PUBLIC_ID}`);
+    }
+    if (config.defaultReasoningEffort && config.defaultReasoningEffort !== MAX_MODEL_REASONING_EFFORT) {
+      throw new Error(`--effort must be ${MAX_MODEL_REASONING_EFFORT}`);
+    }
+    config.defaultModel = publishedModel.publicId;
+    config.defaultReasoningEffort = MAX_MODEL_REASONING_EFFORT;
     const instanceNonce = randomUUID();
     const auth = new CodexAuth();
     upstream = new CodexUpstream(auth);
@@ -245,7 +262,7 @@ function shutdownSignal(): {
 }
 
 function printHelp(): void {
-  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  version [--json]\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --no-web-search\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <alias>\n  --effort <model-supported level>\n  --verbose\n`);
+  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  version [--json]\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --no-web-search\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <${MAX_MODEL_PUBLIC_ID} alias>\n  --effort <${MAX_MODEL_REASONING_EFFORT}>\n  --verbose\n`);
 }
 
 function printVersion(args: string[]): void {

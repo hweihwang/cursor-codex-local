@@ -335,15 +335,19 @@ describe("Responses websocket transport", () => {
       onTurnState: undefined,
     };
     const user = { type: "message", role: "user", content: [{ type: "input_text", text: "hello" }] };
-    await (await pool.start({ ...base, body: { model: "gpt-test", stream: true, input: [user] } }))!.text();
-    await (await pool.start({
+    const firstResponse = (await pool.start({ ...base, body: { model: "gpt-test", stream: true, input: [user] } }))!;
+    expect(firstResponse.headers.get("x-codex-websocket-continuation")).toBe("no_previous_response");
+    await firstResponse.text();
+    const secondResponse = (await pool.start({
       ...base,
       body: {
         model: "gpt-test",
         stream: true,
         input: [user, assistant, { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] }],
       },
-    }))!.text();
+    }))!;
+    expect(secondResponse.headers.get("x-codex-websocket-continuation")).toBe("reused");
+    await secondResponse.text();
     expect(socket.sent[1]!.previous_response_id).toBe("resp_1");
     expect(socket.sent[1]!.input).toEqual([
       { type: "message", role: "user", content: [{ type: "input_text", text: "continue" }] },
@@ -428,6 +432,9 @@ describe("Responses websocket transport", () => {
       cacheFallback: true,
       responsesLiteHeader: false,
       turnStateReused: false,
+      previousResponseReused: false,
+      websocketContinuation: "no_previous_response",
+      httpFallbackReason: null,
     }]);
 
     for (const [promptCacheKey, body] of [

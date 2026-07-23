@@ -183,7 +183,8 @@ class ResponsesWebSocketSession {
     this.busy = true;
     this.lastUsedAt = this.now();
     const propertiesFingerprint = requestPropertiesFingerprint(request.body);
-    const body = websocketBody(request, this.lastResponse, propertiesFingerprint, this.now());
+    const websocketRequest = websocketBody(request, this.lastResponse, propertiesFingerprint, this.now());
+    const body = websocketRequest.body;
     const contextHash = createHash("sha256");
     const input = objectArray(request.body.input);
     for (const item of input) appendContextItem(contextHash, item);
@@ -309,7 +310,12 @@ class ResponsesWebSocketSession {
 
     return new Response(stream, {
       status: 200,
-      headers: { "content-type": "text/event-stream", "x-codex-upstream-transport": "websocket" },
+      headers: {
+        "content-type": "text/event-stream",
+        "x-codex-upstream-transport": "websocket",
+        "x-codex-previous-response-reused": body.previous_response_id === undefined ? "false" : "true",
+        "x-codex-websocket-continuation": websocketRequest.continuation,
+      },
     });
   }
 
@@ -332,7 +338,10 @@ function websocketBody(
   previousResponse: LastResponse | null,
   propertiesFingerprint: string,
   now: number,
-): JsonObject {
+): {
+  body: JsonObject;
+  continuation: "reused" | "no_previous_response" | "properties_changed" | "context_shorter" | "context_changed";
+} {
   const body = structuredClone(request.body);
   body.type = "response.create";
   const metadata = asObject(body.client_metadata) ? { ...asObject(body.client_metadata)! } : {};
@@ -341,17 +350,18 @@ function websocketBody(
   if (request.sendResponsesLiteHeader) metadata.ws_request_header_x_openai_internal_codex_responses_lite = "true";
   body.client_metadata = metadata;
 
-  if (previousResponse && previousResponse.propertiesFingerprint === propertiesFingerprint) {
-    const currentInput = objectArray(request.body.input);
-    if (
-      currentInput.length >= previousResponse.contextLength
-      && contextFingerprint(currentInput.slice(0, previousResponse.contextLength)) === previousResponse.contextFingerprint
-    ) {
-      body.previous_response_id = previousResponse.id;
-      body.input = currentInput.slice(previousResponse.contextLength);
-    }
+  if (!previousResponse) return { body, continuation: "no_previous_response" };
+  if (previousResponse.propertiesFingerprint !== propertiesFingerprint) {
+    return { body, continuation: "properties_changed" };
   }
-  return body;
+  const currentInput = objectArray(request.body.input);
+  if (currentInput.length < previousResponse.contextLength) return { body, continuation: "context_shorter" };
+  if (contextFingerprint(currentInput.slice(0, previousResponse.contextLength)) !== previousResponse.contextFingerprint) {
+    return { body, continuation: "context_changed" };
+  }
+  body.previous_response_id = previousResponse.id;
+  body.input = currentInput.slice(previousResponse.contextLength);
+  return { body, continuation: "reused" };
 }
 
 function requestPropertiesFingerprint(value: JsonObject): string {

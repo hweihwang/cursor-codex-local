@@ -44,6 +44,9 @@ const FALLBACK: PublishedModel[] = [{
 }];
 const VERBOSITIES = new Set(["low", "medium", "high"] as const);
 const CURSOR_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
+export const MAX_MODEL_SLUG = "gpt-5.6-sol";
+export const MAX_MODEL_PUBLIC_ID = `ccl-${MAX_MODEL_SLUG}-max`;
+export const MAX_MODEL_REASONING_EFFORT = "max";
 
 export async function loadModels(path = CODEX_MODELS_CACHE_PATH): Promise<PublishedModel[]> {
   try {
@@ -111,6 +114,33 @@ export function modelsResponse(models: PublishedModel[]): JsonObject {
 }
 
 export function modelVariants(models: readonly PublishedModel[]): PublishedModelVariant[] {
+  const model = models.find((candidate) => candidate.slug === MAX_MODEL_SLUG);
+  if (!model?.supportedReasoningEfforts.includes(MAX_MODEL_REASONING_EFFORT)) return [];
+  return [{
+    model,
+    publicId: MAX_MODEL_PUBLIC_ID,
+    displayName: `${model.displayName} [${effortLabel(MAX_MODEL_REASONING_EFFORT)}]`,
+    reasoningEffort: MAX_MODEL_REASONING_EFFORT,
+  }];
+}
+
+export function resolvePublishedModelVariant(
+  value: string,
+  models: readonly PublishedModel[],
+): PublishedModelVariant | undefined {
+  const variant = modelVariants(models)[0];
+  if (!variant) return undefined;
+  return value === variant.publicId
+    || value === variant.model.publicId
+    || value === variant.model.slug
+    || value === `ccl/${variant.model.slug}`
+    ? variant
+    : undefined;
+}
+
+export function resolveModelVariant(value: string, models: readonly PublishedModel[]): PublishedModelVariant | undefined {
+  const published = resolvePublishedModelVariant(value, models);
+  if (published) return published;
   const baseIds = new Set(models.map((model) => model.publicId));
   const seen = new Set<string>();
   const variants: PublishedModelVariant[] = [];
@@ -132,11 +162,7 @@ export function modelVariants(models: readonly PublishedModel[]): PublishedModel
       });
     }
   }
-  return variants;
-}
-
-export function resolveModelVariant(value: string, models: readonly PublishedModel[]): PublishedModelVariant | undefined {
-  return modelVariants(models).find((variant) => variant.publicId === value)
+  return variants.find((variant) => variant.publicId === value)
     ?? models.map((model) => ({
       model,
       publicId: model.publicId,

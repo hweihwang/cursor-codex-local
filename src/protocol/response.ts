@@ -166,6 +166,10 @@ export class ChatAccumulator {
     return this.usage ? structuredClone(this.usage) : null;
   }
 
+  urlCitationCount(): number {
+    return this.annotations.length;
+  }
+
   private updateMetadata(event: JsonObject): void {
     const response = asObject(event.response);
     const id = stringValue(response?.id) ?? stringValue(event.response_id);

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { AppError } from "../errors.ts";
-import { resolveModelVariant, type PublishedModel } from "../models.ts";
+import { resolveModelVariant, resolvePublishedModelVariant, type PublishedModel } from "../models.ts";
 import { isReasoningEffort, type JsonObject, type NormalizedRequest, type ReasoningEffort } from "../types.ts";
 import { CODEX_ID_LIMIT, IdentifierMap, normalizeToolName, qualifyToolName } from "./ids.ts";
 import { sanitizeReasoningItem } from "./reasoning.ts";
@@ -25,6 +25,7 @@ export interface NormalizeOptions {
   models?: readonly PublishedModel[];
   conversationIdentity?: string | null;
   injectNativeWebSearch?: boolean;
+  requirePublishedModel?: boolean;
 }
 
 export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): NormalizedRequest {
@@ -36,13 +37,18 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     throw new AppError('request must contain an "input" or "messages" array', 400, "invalid_request_error");
   }
 
-  const publicModel = typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : options.defaultModel;
-  const fast = publicModel.endsWith("-extra");
-  const selectedPublicModel = fast ? publicModel.slice(0, -6) : publicModel;
+  const requestedPublicModel = typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : options.defaultModel;
+  const fast = requestedPublicModel.endsWith("-extra");
+  const selectedPublicModel = fast ? requestedPublicModel.slice(0, -6) : requestedPublicModel;
+  if (options.models && options.requirePublishedModel && !resolvePublishedModelVariant(selectedPublicModel, options.models)) {
+    throw new AppError(`Model name is not valid: "${selectedPublicModel}"`, 400, "invalid_request_error", "model_not_found");
+  }
   const selectedVariant = options.models ? resolveModelVariant(selectedPublicModel, options.models) : undefined;
   const selectedModel = selectedVariant?.model;
+  const publicModel = selectedVariant?.publicId ?? selectedPublicModel;
   const upstreamModel = selectedModel?.slug ?? resolveUpstreamModel(selectedPublicModel);
   const toolNames = new IdentifierMap(normalizeToolName);
+  const suppressedClientWebSearchTools = clientWebSearchDeclarationCount(raw.tools);
   const permitsInjectedTools = raw.tool_choice !== "none"
     && !(Array.isArray(raw.tools) && raw.tools.length === 0);
   const nativeWebSearch = addNativeWebSearch(
@@ -163,7 +169,9 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     reverseToolNames: toolNames.reverseMappings(),
     useResponsesLite: selectedModel?.useResponsesLite === true,
     sendResponsesLiteHeader: selectedModel?.useResponsesLite === true && hostedTools.length === 0,
+    nativeWebSearchAvailable: hostedTools.length > 0,
     injectedWebSearch: nativeWebSearch.injected,
+    suppressedClientWebSearchTools,
   };
 }
 
@@ -188,6 +196,7 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
       if (typeof source.name !== "string" || !source.name.trim()) {
         throw new AppError(`tools[${index}] function name is required`, 400, "invalid_request_error");
       }
+      if (isClientWebSearchName(source.name)) continue;
       const name = toolNames.normalize(source.name);
       const flattened: JsonObject = {
         type: "function",
@@ -206,6 +215,7 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
       if (typeof tool.name !== "string" || !tool.name.trim()) {
         throw new AppError(`tools[${index}] custom tool name is required`, 400, "invalid_request_error");
       }
+      if (isClientWebSearchName(tool.name)) continue;
       const clone = structuredClone(tool);
       clone.name = toolNames.normalize(tool.name);
       output.push(clone);
@@ -222,9 +232,14 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
           throw new AppError(`tools[${index}] namespace children must be function tools`, 400, "invalid_request_error");
         }
       }
-      const children = normalizeTools(tool.tools, toolNames);
-      for (let childIndex = 0; childIndex < tool.tools.length; childIndex += 1) {
-        const originalChild = asObject(tool.tools[childIndex]);
+      const retainedChildren = tool.tools.filter((child) => {
+        const candidate = asObject(child);
+        const source = asObject(candidate?.function) ?? candidate;
+        return typeof source?.name !== "string" || !isClientWebSearchName(source.name);
+      });
+      const children = normalizeTools(retainedChildren, toolNames);
+      for (let childIndex = 0; childIndex < retainedChildren.length; childIndex += 1) {
+        const originalChild = asObject(retainedChildren[childIndex]);
         const normalizedChild = children[childIndex];
         const originalChildName = typeof originalChild?.name === "string"
           ? originalChild.name : typeof asObject(originalChild?.function)?.name === "string" ? asObject(originalChild?.function)!.name as string : null;
@@ -235,6 +250,7 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
           throw new AppError(`tools[${index}] namespace creates an ambiguous qualified tool name`, 400, "invalid_request_error");
         }
       }
+      if (children.length === 0) continue;
       const clone = structuredClone(tool);
       clone.name = namespace;
       if (typeof clone.description !== "string") clone.description = `Tools in the ${originalNamespace} namespace.`;
@@ -279,15 +295,38 @@ function normalizeToolChoice(raw: unknown, toolNames: IdentifierMap): unknown {
   if (choice.type === "function") {
     const fn = asObject(choice.function);
     const original = typeof fn?.name === "string" ? fn.name : typeof choice.name === "string" ? choice.name : null;
+    if (original && isClientWebSearchName(original)) return "auto";
     if (original) return { type: "function", name: toolNames.normalize(original) };
   }
   if (choice.type === "custom" && typeof choice.name === "string") {
+    if (isClientWebSearchName(choice.name)) return "auto";
     return { ...choice, name: toolNames.normalize(choice.name) };
   }
   if (choice.type === "namespace" && typeof choice.name === "string") {
     return { ...choice, name: toolNames.normalize(choice.name) };
   }
   return structuredClone(choice);
+}
+
+function clientWebSearchDeclarationCount(raw: unknown): number {
+  if (!Array.isArray(raw)) return 0;
+  let count = 0;
+  for (const value of raw) {
+    const tool = asObject(value);
+    if (!tool) continue;
+    const source = asObject(tool.function) ?? tool;
+    if (
+      (tool.type === "function" || tool.type === "custom")
+      && typeof source.name === "string"
+      && isClientWebSearchName(source.name)
+    ) count += 1;
+    if (tool.type === "namespace") count += clientWebSearchDeclarationCount(tool.tools);
+  }
+  return count;
+}
+
+function isClientWebSearchName(value: string): boolean {
+  return value.toLowerCase().replace(/[^a-z0-9]/g, "") === "websearch";
 }
 
 function liftInstructions(input: unknown, existing: unknown): { input: unknown[]; instructions: string } {

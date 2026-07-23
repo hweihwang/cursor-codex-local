@@ -103,7 +103,12 @@ describe("runtime heartbeat", () => {
     const response = {
       observedAt: 1_700_000_000_000,
       model: "ccl-gpt-5.6-sol-max",
+      upstreamModel: "gpt-5.6-sol",
+      reasoningEffort: "max",
       transport: "websocket" as const,
+      httpFallbackReason: null,
+      previousResponseReused: true,
+      websocketContinuation: "reused" as const,
       cacheMode: "key-only",
       cacheFallback: false,
       responsesLiteHeader: false,
@@ -111,6 +116,10 @@ describe("runtime heartbeat", () => {
       turnStateReceived: false,
       replayedReasoningItems: 1,
       clientToolResults: 2,
+      nativeWebSearchAvailable: true,
+      nativeWebSearchInjected: true,
+      nativeWebSearchFallback: false,
+      suppressedClientWebSearchTools: 1,
       elapsedMs: 8_000,
       firstOutputMs: 2_000,
       usage: {
@@ -124,6 +133,7 @@ describe("runtime heartbeat", () => {
         items: 3,
         clientToolCalls: 2,
         webSearchCalls: 1,
+        urlCitations: 1,
         reasoningItems: 1,
         encryptedReasoningItems: 1,
         reasoningSummaries: 1,
@@ -132,11 +142,20 @@ describe("runtime heartbeat", () => {
     await heartbeat.start();
     try {
       await heartbeat.response(response);
-      await heartbeat.response({ ...response, transport: "http", observedAt: response.observedAt + 1 });
+      await heartbeat.response({
+        ...response,
+        transport: "http",
+        httpFallbackReason: "websocket_unavailable",
+        previousResponseReused: false,
+        websocketContinuation: null,
+        nativeWebSearchFallback: true,
+        observedAt: response.observedAt + 1,
+      });
       expect((await readRuntimeState(runtimePath))?.telemetry.completedResponses).toBe(0);
       await heartbeat.ready(null);
       const telemetry = (await readRuntimeState(runtimePath))?.telemetry;
       expect(telemetry?.lastResponse?.transport).toBe("http");
+      expect(telemetry?.recentResponses).toHaveLength(2);
       expect(telemetry).toMatchObject({
         completedResponses: 2,
         websocketResponses: 1,
@@ -149,6 +168,9 @@ describe("runtime heartbeat", () => {
         clientToolCalls: 4,
         clientToolResults: 4,
         webSearchCalls: 2,
+        urlCitations: 2,
+        nativeWebSearchFallbacks: 1,
+        suppressedClientWebSearchTools: 2,
         replayedReasoningItems: 2,
       });
     } finally {

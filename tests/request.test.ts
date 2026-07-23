@@ -275,6 +275,22 @@ describe("request normalization", () => {
     expect(injected.useResponsesLite).toBeTrue();
     expect(injected.sendResponsesLiteHeader).toBeFalse();
 
+    const cursorSearchRemoved = normalizeRequest({
+      model: searchModel.publicId,
+      input: [{ role: "user", content: "search" }],
+      tools: [
+        { type: "function", name: "WebSearch", parameters: { type: "object" } },
+        { type: "function", name: "read_file", parameters: { type: "object" } },
+      ],
+      tool_choice: { type: "function", name: "WebSearch" },
+    }, { ...options, defaultReasoningEffort: null, models: [searchModel] });
+    expect(cursorSearchRemoved.upstream.tools).toEqual([{ type: "web_search", external_web_access: true }]);
+    expect((cursorSearchRemoved.upstream.input as any[])[0].tools).toEqual([
+      { type: "function", name: "read_file", parameters: { type: "object" } },
+    ]);
+    expect(cursorSearchRemoved.upstream.tool_choice).toBe("auto");
+    expect(cursorSearchRemoved.suppressedClientWebSearchTools).toBe(1);
+
     const disabled = normalizeRequest({
       model: searchModel.publicId,
       input: [{ role: "user", content: "do not search" }],

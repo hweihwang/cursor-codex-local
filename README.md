@@ -67,17 +67,17 @@ bun run activate
 
 `activate` builds the current source in a staging directory, embeds one content-derived build ID into the proxy and helper, force-installs the VSIX, atomically installs the artifacts under `~/.cursor-codex-local/current`, installs a persistent per-user launch agent, restarts the proxy, and returns success only after the installed helper and live proxy identities match the new build. If an open Cursor helper was present before installation, its upgraded heartbeat is required before success; otherwise the verified installed helper loads on the next desktop Cursor start. Failed upgrades restore the previous artifacts, helper, plist, launch arguments, and service. Failed first installs remove the incomplete service and artifacts. A live helper restarts Cursor's extension host when its installed build changes. A supervised proxy also exits when a newer completed build replaces it.
 
-Run options passed after `activate` are persisted in the launch agent:
+Run options passed after `activate` replace the launch-agent options. An optionless upgrade preserves the installed options:
 
 ```bash
-bun run activate -- --tunnel-id <UUID> --tunnel-url https://codex.example.com --model ccl-gpt-5.6-sol --effort high
+bun run activate -- --tunnel-id <UUID> --tunnel-url https://codex.example.com
 ```
 
 In Cursor settings:
 
 1. Set **OpenAI Base URL** to the printed URL ending in `/v1`.
 2. Paste the copied value as the OpenAI API key.
-3. Add one of the printed custom model IDs. Effort-qualified aliases such as `ccl-gpt-5.6-sol-high` and `ccl-gpt-5.6-sol-max` make reasoning effort selectable in Cursor's model picker.
+3. Add the only printed custom model ID: `ccl-gpt-5.6-sol-max`.
 4. Select that custom model in Agent.
 
 The key remains in macOS Keychain under service `CURSOR_CODEX_LOCAL_PROXY_KEY`. First-run creation is sent through `security -i` input and verified by readback; the CLI never prints the key or places it in process arguments.
@@ -105,7 +105,7 @@ cursor-codex-local [--port N] [--no-tunnel]
 ```
 
 `--verbose` logs structural request information only, never prompts or credentials.
-`--no-web-search` disables automatic native-search injection; client-declared search tools remain unchanged.
+`--no-web-search` is an emergency kill switch for native-search injection. Cursor's client-side `WebSearch` declaration is always removed.
 
 For a URL that survives restarts, create and route a Cloudflare named tunnel first, then provide its UUID and public HTTPS origin:
 
@@ -123,14 +123,14 @@ Cloudflared must be able to find the named tunnel credential created by `cloudfl
 - Quick tunnels also reconnect automatically, but Cloudflare can assign a new URL. The helper refuses to re-enable custom API mode against a stale URL, shows **Codex URL Stale**, and can copy the replacement URL and open Cursor settings. Cursor exposes no supported extension API for changing this private setting automatically.
 - Standalone Cursor Agents does not host ordinary UI extensions. The launchd proxy therefore reconciles the persisted API-mode boolean every five seconds when no live helper exists. It uses SQLite `json_set` on that one field, preserves every sibling value, rejects a symlinked/foreign Cursor database, disables the field while the endpoint is unavailable or mismatched, and yields immediately when a desktop helper appears.
 - Cloudflare documents quick tunnels as a development service with a 200 in-flight request limit. Use a named tunnel for sustained or concurrent Agent work.
-- Cursor built-in model IDs may bypass the custom OpenAI base URL. Use the `ccl-` aliases.
-- Cursor does not expose a reasoning-effort control for custom models. The proxy publishes `-low`, `-medium`, `-high`, `-xhigh`, and `-max` aliases when the selected Codex model supports them; `-max` is the highest published effort.
+- Cursor built-in model IDs may bypass the custom OpenAI base URL. Use `ccl-gpt-5.6-sol-max`.
+- The proxy publishes only `ccl-gpt-5.6-sol-max`. Cursor background requests that send the hidden base ID are canonicalized to that model and forced to `reasoning.effort=max`; every other model ID is rejected.
 - The proxy must remain running during Agent use.
 - Encrypted reasoning replay is held in private process memory for up to 24 idle hours and is bounded to 64 MiB globally. Sticky turn-routing state still expires after one hour. Exact conversation-prefix anchors, model identity, cache identity, and complete tool call/output pairs gate every insertion.
 - Conversation identity prefers Cursor/Codex thread metadata and explicit prompt-cache keys. Without one, the proxy uses isolated in-memory UUIDs and follows unique history/tool anchors. Indistinguishable first requests cannot be associated safely and intentionally receive separate identities.
-- Models whose Codex metadata advertises search receive OpenAI's live native server-side `web_search` tool automatically unless `--no-web-search` is set. Existing declarations are preserved without duplication, explicit `tool_choice: "none"` is honored, and search calls plus URL citations round-trip through Chat history. For Responses Lite models, client tools stay in `additional_tools`; hosted search is sent top-level without the Lite-only transport marker that rejects hosted tools. If that undocumented hybrid is rejected with its known incompatibility signature, only that request retries once without the injected search; explicit client search and later requests are unchanged.
+- OpenAI's live native server-side `web_search` tool is injected automatically unless `--no-web-search` is set. Cursor's function/custom `WebSearch` declaration is removed so search has one owner; official native declarations are preserved without duplication, explicit `tool_choice: "none"` is honored, and search calls plus URL citations round-trip through Chat history. For Responses Lite, Cursor client tools stay in `additional_tools`; hosted search is sent top-level without the Lite-only transport marker. If that undocumented hybrid is rejected with its known incompatibility signature, only that request retries once without injected search and records the fallback.
 - Fresh primary quota usage from native `codex.rate_limits` WebSocket events or compatible `x-codex-primary-*` HTTP headers is written to private `runtime.json` and shown in the helper tooltip. A fresh snapshot is also appended to 429 errors; stale or malformed data is ignored.
-- Each completed response records content-free telemetry in the coalesced private runtime heartbeat: transport, first-output/total latency, cache-read/write and reasoning usage, client/search tool counts, encrypted-reasoning output, and replay count. The helper shows one concise fresh summary. Session totals reset with the proxy; prompts, tool arguments, response text, credentials, conversation IDs, and turn state are never persisted.
+- Each completed response records content-free telemetry in the coalesced private runtime heartbeat: effective model/effort, transport and HTTP-fallback reason, WebSocket continuation or exact-prefix miss class, first-output/total latency, cache-read/write and reasoning usage, client/native-search tool counts, suppressed Cursor search declarations, citations, encrypted-reasoning output, and replay count. The latest 512 response records and session totals reset with the proxy. Prompts, tool arguments, response text, credentials, conversation IDs, and turn state are never persisted.
 - Cursor terminal calls buffer their arguments until complete. Invalid optional `notify_on_output` values (empty or unsupported RE2 syntax) are removed before Cursor validates the call; commands and valid notification patterns are unchanged.
 - When a client omits `reasoning.summary`, the proxy requests `concise`; explicit supported summary settings remain unchanged.
 - Turn state is replayed only when the upstream returns `x-codex-turn-state`, and only within the same user turn. Some accounts or backend revisions do not emit it.

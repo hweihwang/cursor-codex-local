@@ -5,7 +5,7 @@ import { isInvalidReasoningFailure, stripInvalidReasoning } from "./protocol/rea
 import { currentRateLimitSnapshot, parseRateLimitHeaders, withRateLimitContext } from "./rate-limits.ts";
 import { ResponsesWebSocketPool, type WebSocketFactory } from "./responses-websocket.ts";
 import type { CodexAuth } from "./auth/codex-auth.ts";
-import type { JsonObject, RateLimitSnapshot } from "./types.ts";
+import type { HttpFallbackReason, JsonObject, RateLimitSnapshot, WebSocketContinuation } from "./types.ts";
 
 export interface UpstreamRequest {
   body: JsonObject;
@@ -27,6 +27,9 @@ export interface UpstreamDiagnostics {
   cacheFallback: boolean;
   responsesLiteHeader: boolean;
   turnStateReused: boolean;
+  previousResponseReused: boolean;
+  websocketContinuation: WebSocketContinuation | null;
+  httpFallbackReason: HttpFallbackReason | null;
 }
 
 export interface UpstreamTransport {
@@ -87,9 +90,10 @@ export class CodexUpstream implements UpstreamTransport {
     let usedCacheFallback = body !== requestedBody;
     let snapshot = await this.auth.freshSnapshot();
     const websocket = await this.startWebSocket({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
-    if (websocket) {
+    if (websocket.response) {
       return this.success(request, websocket.response, websocket.body, usedCacheFallback || websocket.body !== body);
     }
+    const httpFallbackReason = websocket.fallbackReason;
     let response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
     if (response.status === 401) {
       await response.body?.cancel().catch(() => {});
@@ -98,7 +102,7 @@ export class CodexUpstream implements UpstreamTransport {
     }
     if (response.ok) {
       if (cacheFallback && cacheKey) this.implicitCacheControlsSupported.set(cacheKey, !usedCacheFallback);
-      return this.success(request, response, body, usedCacheFallback);
+      return this.success(request, response, body, usedCacheFallback, httpFallbackReason);
     }
 
     let detail = await safeErrorDetail(response);
@@ -111,7 +115,7 @@ export class CodexUpstream implements UpstreamTransport {
         cacheFallback = implicitCacheFallback(body);
         if (response.ok) {
           if (cacheFallback && cacheKey) this.implicitCacheControlsSupported.set(cacheKey, !usedCacheFallback);
-          return this.success(request, response, body, usedCacheFallback);
+          return this.success(request, response, body, usedCacheFallback, httpFallbackReason);
         }
         detail = await safeErrorDetail(response);
       }
@@ -122,7 +126,7 @@ export class CodexUpstream implements UpstreamTransport {
       usedCacheFallback = true;
       if (response.ok) {
         if (cacheKey) this.implicitCacheControlsSupported.set(cacheKey, false);
-        return this.success(request, response, body, usedCacheFallback);
+        return this.success(request, response, body, usedCacheFallback, httpFallbackReason);
       }
       detail = await safeErrorDetail(response);
       if (response.status === 400 && isInvalidReasoningFailure(detail)) {
@@ -132,7 +136,7 @@ export class CodexUpstream implements UpstreamTransport {
           response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId);
           if (response.ok) {
             if (cacheKey) this.implicitCacheControlsSupported.set(cacheKey, false);
-            return this.success(request, response, repaired, usedCacheFallback);
+            return this.success(request, response, repaired, usedCacheFallback, httpFallbackReason);
           }
           detail = await safeErrorDetail(response);
         }
@@ -148,14 +152,26 @@ export class CodexUpstream implements UpstreamTransport {
     this.webSocketPool?.close();
   }
 
-  private success(request: UpstreamRequest, response: Response, body: JsonObject, cacheFallback: boolean): Response {
+  private success(
+    request: UpstreamRequest,
+    response: Response,
+    body: JsonObject,
+    cacheFallback: boolean,
+    httpFallbackReason: HttpFallbackReason | null = null,
+  ): Response {
     if (request.onDiagnostics) {
+      const transport = response.headers.get("x-codex-upstream-transport") === "websocket" ? "websocket" : "http";
       notifyObserver(request.onDiagnostics, {
-        transport: response.headers.get("x-codex-upstream-transport") === "websocket" ? "websocket" : "http",
+        transport,
         cacheMode: promptCacheMode(body),
         cacheFallback,
         responsesLiteHeader: request.sendResponsesLiteHeader === true,
         turnStateReused: !!request.turnState,
+        previousResponseReused: response.headers.get("x-codex-previous-response-reused") === "true",
+        websocketContinuation: transport === "websocket"
+          ? websocketContinuation(response.headers.get("x-codex-websocket-continuation"))
+          : null,
+        httpFallbackReason: transport === "http" ? httpFallbackReason : null,
       });
     }
     return response;
@@ -165,10 +181,15 @@ export class CodexUpstream implements UpstreamTransport {
     request: UpstreamRequest,
     accessToken: string,
     accountId: string,
-  ): Promise<{ response: Response; body: JsonObject } | null> {
-    if (!this.webSocketPool) return null;
+  ): Promise<
+    | { response: Response; body: JsonObject; fallbackReason: null }
+    | { response: null; body: JsonObject; fallbackReason: HttpFallbackReason }
+  > {
+    if (!this.webSocketPool) {
+      return { response: null, body: request.body, fallbackReason: "websocket_disabled" };
+    }
     const body = websocketCandidate(request.body);
-    if (!body) return null;
+    if (!body) return { response: null, body: request.body, fallbackReason: "incompatible_request" };
     const response = await this.webSocketPool.start({
       key: `${accountId}\0${String(request.body.model ?? "")}\0${request.promptCacheKey}`,
       body,
@@ -180,7 +201,9 @@ export class CodexUpstream implements UpstreamTransport {
       onTurnState: request.onTurnState,
       ...(request.onRateLimits ? { onRateLimits: request.onRateLimits } : {}),
     });
-    return response ? { response, body } : null;
+    return response
+      ? { response, body, fallbackReason: null }
+      : { response: null, body, fallbackReason: "websocket_unavailable" };
   }
 
   private async dispatchWithRetries(request: UpstreamRequest, accessToken: string, accountId: string): Promise<Response> {
@@ -370,6 +393,16 @@ function websocketUrl(httpUrl: string): string {
   const url = new URL(httpUrl);
   url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
   return url.toString();
+}
+
+function websocketContinuation(value: string | null): WebSocketContinuation | null {
+  return value === "reused"
+    || value === "no_previous_response"
+    || value === "properties_changed"
+    || value === "context_shorter"
+    || value === "context_changed"
+    ? value
+    : null;
 }
 
 function nativeWebSocketFactory(url: string, options: Bun.WebSocketOptions): WebSocket {

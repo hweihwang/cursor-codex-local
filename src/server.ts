@@ -33,7 +33,7 @@ export interface ServerDependencies {
 interface ResponseObserver {
   resetFirstOutput(): void;
   chunks(chunks: readonly JsonObject[]): void;
-  completed(items: readonly JsonObject[], usage: Usage | null, elapsedMs: number): void;
+  completed(items: readonly JsonObject[], usage: Usage | null, elapsedMs: number, urlCitations: number): void;
 }
 
 export function createRequestHandler(deps: ServerDependencies): (request: Request) => Promise<Response> {
@@ -97,6 +97,7 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
         models: deps.models,
         conversationIdentity: transportIdentity ?? fallbackIdentity,
         injectNativeWebSearch: deps.config.nativeWebSearch,
+        requirePublishedModel: true,
       });
       const prepared = state.prepare(normalized.upstream, normalized.promptCacheKey, deps.installationId);
       deps.logger.requestShape(prepared.body);
@@ -107,6 +108,7 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
       let diagnostics: UpstreamDiagnostics | null = null;
       let firstOutputAt: number | null = null;
       let turnStateReceived = false;
+      let nativeWebSearchFallbackUsed = false;
       const responseObserver: ResponseObserver = {
         resetFirstOutput() {
           firstOutputAt = null;
@@ -114,18 +116,27 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
         chunks(chunks) {
           if (firstOutputAt === null && chunks.some(chatChunkIsMeaningful)) firstOutputAt = performance.now();
         },
-        completed(items, usage, elapsedMs) {
+        completed(items, usage, elapsedMs, urlCitations) {
           if (!deps.onResponse) return;
           try {
             deps.onResponse(responseTelemetry({
               publicModel: normalized.publicModel,
+              upstreamModel: normalized.upstreamModel,
+              reasoningEffort: typeof (normalized.upstream.reasoning as JsonObject | undefined)?.effort === "string"
+                ? (normalized.upstream.reasoning as JsonObject).effort as string
+                : null,
               diagnostics,
               turnStateReceived,
               replayedReasoningItems: Math.max(0, replayedReasoningItems),
               clientToolResults,
+              nativeWebSearchAvailable: normalized.nativeWebSearchAvailable,
+              nativeWebSearchInjected: normalized.injectedWebSearch,
+              nativeWebSearchFallback: nativeWebSearchFallbackUsed,
+              suppressedClientWebSearchTools: normalized.suppressedClientWebSearchTools,
               elapsedMs,
               firstOutputMs: firstOutputAt === null ? null : firstOutputAt - startedAt,
               items,
+              urlCitations,
               usage,
             }));
           } catch {
@@ -140,7 +151,6 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
       let turnState = prepared.turnState;
       let upstreamBody = prepared.body;
       let sendResponsesLiteHeader = normalized.sendResponsesLiteHeader;
-      let nativeWebSearchFallbackUsed = false;
       const applyNativeWebSearchFallback = (error: unknown): boolean => {
         if (
           nativeWebSearchFallbackUsed
@@ -319,7 +329,7 @@ async function nonStreamingResponse(
       const usage = mapper.usageDetails();
       const elapsedMs = performance.now() - startedAt;
       logger.responseShape(items, usage, elapsedMs);
-      observer.completed(items, usage, elapsedMs);
+      observer.completed(items, usage, elapsedMs, mapper.urlCitationCount());
       return Response.json(mapper.toCompletion(), { headers: securityHeaders() });
     } catch (error) {
       if (attempt >= MAX_STREAM_RETRIES) throw withRateLimitContext(error, rateLimits());
@@ -382,7 +392,7 @@ function streamingResponse(
             const usage = mapper.usageDetails();
             const elapsedMs = performance.now() - startedAt;
             logger.responseShape(items, usage, elapsedMs);
-            observer.completed(items, usage, elapsedMs);
+            observer.completed(items, usage, elapsedMs, mapper.urlCitationCount());
             controller.enqueue(encodeDone());
             break;
           } catch (error) {
@@ -601,20 +611,34 @@ function trailingClientToolOutputCount(value: unknown): number {
 
 function responseTelemetry(options: {
   publicModel: string;
+  upstreamModel: string;
+  reasoningEffort: string | null;
   diagnostics: UpstreamDiagnostics | null;
   turnStateReceived: boolean;
   replayedReasoningItems: number;
   clientToolResults: number;
+  nativeWebSearchAvailable: boolean;
+  nativeWebSearchInjected: boolean;
+  nativeWebSearchFallback: boolean;
+  suppressedClientWebSearchTools: number;
   elapsedMs: number;
   firstOutputMs: number | null;
   items: readonly JsonObject[];
+  urlCitations: number;
   usage: Usage | null;
 }): ResponseTelemetry {
   const reasoning = options.items.filter((item) => item.type === "reasoning");
   return {
     observedAt: Date.now(),
     model: /^[\x20-\x7e]{1,128}$/.test(options.publicModel) ? options.publicModel : "unknown",
+    upstreamModel: /^[a-zA-Z0-9._/-]{1,128}$/.test(options.upstreamModel) ? options.upstreamModel : "unknown",
+    reasoningEffort: options.reasoningEffort && /^[a-z][a-z0-9_-]{0,63}$/.test(options.reasoningEffort)
+      ? options.reasoningEffort
+      : null,
     transport: options.diagnostics?.transport ?? null,
+    httpFallbackReason: options.diagnostics?.httpFallbackReason ?? null,
+    previousResponseReused: options.diagnostics?.previousResponseReused ?? false,
+    websocketContinuation: options.diagnostics?.websocketContinuation ?? null,
     cacheMode: options.diagnostics?.cacheMode ?? null,
     cacheFallback: options.diagnostics?.cacheFallback ?? false,
     responsesLiteHeader: options.diagnostics?.responsesLiteHeader ?? false,
@@ -622,6 +646,10 @@ function responseTelemetry(options: {
     turnStateReceived: options.turnStateReceived,
     replayedReasoningItems: options.replayedReasoningItems,
     clientToolResults: options.clientToolResults,
+    nativeWebSearchAvailable: options.nativeWebSearchAvailable,
+    nativeWebSearchInjected: options.nativeWebSearchInjected,
+    nativeWebSearchFallback: options.nativeWebSearchFallback,
+    suppressedClientWebSearchTools: options.suppressedClientWebSearchTools,
     elapsedMs: Math.max(0, Math.round(options.elapsedMs)),
     firstOutputMs: options.firstOutputMs === null ? null : Math.max(0, Math.round(options.firstOutputMs)),
     usage: options.usage ? structuredClone(options.usage) : null,
@@ -629,6 +657,7 @@ function responseTelemetry(options: {
       items: options.items.length,
       clientToolCalls: options.items.filter(isClientToolCall).length,
       webSearchCalls: options.items.filter((item) => item.type === "web_search_call").length,
+      urlCitations: options.urlCitations,
       reasoningItems: reasoning.length,
       encryptedReasoningItems: reasoning.filter((item) => typeof item.encrypted_content === "string").length,
       reasoningSummaries: reasoning.filter((item) => Array.isArray(item.summary) && item.summary.length > 0).length,

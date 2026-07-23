@@ -4,6 +4,8 @@ import { APP_DIR, HEARTBEAT_INTERVAL_MS, MODE_PATH, RUNTIME_PATH } from "./const
 import { atomicWritePrivate, ensurePrivateDir, readTextIfExists, removeIfExists } from "./fs.ts";
 import type { RateLimitSnapshot, ResponseTelemetry, RuntimeState, RuntimeTelemetry } from "./types.ts";
 
+const RECENT_RESPONSES_LIMIT = 512;
+
 export interface RuntimeHeartbeatOptions {
   appDir?: string;
   runtimePath?: string;
@@ -95,8 +97,19 @@ export class RuntimeHeartbeat {
     telemetry.clientToolCalls = addCount(telemetry.clientToolCalls, snapshot.output.clientToolCalls);
     telemetry.clientToolResults = addCount(telemetry.clientToolResults, snapshot.clientToolResults);
     telemetry.webSearchCalls = addCount(telemetry.webSearchCalls, snapshot.output.webSearchCalls);
+    telemetry.urlCitations = addCount(telemetry.urlCitations, snapshot.output.urlCitations);
+    telemetry.nativeWebSearchFallbacks = addCount(telemetry.nativeWebSearchFallbacks, snapshot.nativeWebSearchFallback ? 1 : 0);
+    telemetry.suppressedClientWebSearchTools = addCount(
+      telemetry.suppressedClientWebSearchTools,
+      snapshot.suppressedClientWebSearchTools,
+    );
     telemetry.replayedReasoningItems = addCount(telemetry.replayedReasoningItems, snapshot.replayedReasoningItems);
-    telemetry.lastResponse = structuredClone(snapshot);
+    const copy = structuredClone(snapshot);
+    telemetry.lastResponse = copy;
+    telemetry.recentResponses.push(copy);
+    if (telemetry.recentResponses.length > RECENT_RESPONSES_LIMIT) {
+      telemetry.recentResponses.splice(0, telemetry.recentResponses.length - RECENT_RESPONSES_LIMIT);
+    }
   }
 
   async stop(): Promise<void> {
@@ -187,8 +200,12 @@ function emptyTelemetry(): RuntimeTelemetry {
     clientToolCalls: 0,
     clientToolResults: 0,
     webSearchCalls: 0,
+    urlCitations: 0,
+    nativeWebSearchFallbacks: 0,
+    suppressedClientWebSearchTools: 0,
     replayedReasoningItems: 0,
     lastResponse: null,
+    recentResponses: [],
   };
 }
 

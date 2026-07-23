@@ -42,6 +42,11 @@ export function persistentRunArguments(args: string[]): string[] {
   return output;
 }
 
+export function persistentRunArgumentsFromProgramArguments(value: unknown): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.some((argument) => typeof argument !== "string")) return [];
+  return persistentRunArguments((value as string[]).slice(1));
+}
+
 export async function commitInstallation(staged: string, installDir: string): Promise<string | null> {
   const previous = join(dirname(installDir), `.previous-${uniqueSuffix()}`);
   let hadPrevious = false;
