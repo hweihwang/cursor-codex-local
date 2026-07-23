@@ -10,6 +10,8 @@ export interface AppConfig {
   host: "127.0.0.1";
   port: number;
   tunnel: boolean;
+  tunnelId?: string | null;
+  tunnelUrl?: string | null;
   defaultModel: string;
   defaultReasoningEffort: ReasoningEffort | null;
   verbose: boolean;
@@ -49,4 +51,5 @@ export interface NormalizedRequest {
   promptCacheKey: string;
   reverseToolNames: Map<string, string>;
   useResponsesLite: boolean;
+  sendResponsesLiteHeader: boolean;
 }

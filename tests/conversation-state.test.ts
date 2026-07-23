@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { ConversationStateStore } from "../src/conversation-state.ts";
+import { ConversationStateStore, inputPrefixFingerprints } from "../src/conversation-state.ts";
 
 const installationId = "11111111-1111-4111-8111-111111111111";
 const promptCacheKey = "conversation-1";
@@ -104,12 +104,71 @@ describe("conversation state", () => {
     expect((next.body.input as any[]).filter((item) => item.type === "reasoning")).toHaveLength(1);
   });
 
+  test("replaces visible Chat reasoning with cached encrypted reasoning before assistant output", () => {
+    const store = new ConversationStateStore();
+    const assistant = { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] };
+    const first = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    store.record(first.scope, [reasoning(1), assistant]);
+
+    const next = store.prepare({
+      ...common,
+      input: [
+        user("inspect"),
+        { type: "reasoning", summary: [{ type: "summary_text", text: "step 1" }] },
+        assistant,
+        user("continue"),
+      ],
+    }, promptCacheKey, installationId);
+
+    const input = next.body.input as any[];
+    expect(input.map((item) => item.type)).toEqual(["message", "reasoning", "message", "message"]);
+    expect(input[1]).toEqual({
+      type: "reasoning",
+      encrypted_content: signature(1),
+      summary: [{ type: "summary_text", text: "step 1" }],
+    });
+  });
+
   test("isolates state by model and prompt-cache key", () => {
     const store = new ConversationStateStore();
     const first = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
     store.captureTurnState(first.scope, "turn-state-1");
     const other = store.prepare({ ...common, input: [user("inspect")] }, "conversation-2", installationId);
     expect(other.turnState).toBeNull();
+  });
+
+  test("keeps replay overnight without retaining stale turn routing", () => {
+    let now = 0;
+    const store = new ConversationStateStore(() => now);
+    const first = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    store.captureTurnState(first.scope, "sticky");
+    store.record(first.scope, [
+      reasoning(1),
+      { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}" },
+    ]);
+
+    now = 12 * 60 * 60 * 1_000;
+    const overnight = store.prepare({
+      ...common,
+      input: [
+        user("inspect"),
+        { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+      ],
+    }, promptCacheKey, installationId);
+    expect(overnight.turnState).toBeNull();
+    expect((overnight.body.input as any[]).some((item) => item.encrypted_content === signature(1))).toBeTrue();
+
+    now += 24 * 60 * 60 * 1_000 + 1;
+    const expired = store.prepare({
+      ...common,
+      input: [
+        user("inspect"),
+        { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+      ],
+    }, promptCacheKey, installationId);
+    expect((expired.body.input as any[]).some((item) => item.type === "reasoning")).toBeFalse();
   });
 
   test("keeps replay anchors stable when Responses Lite context tools change", () => {
@@ -173,6 +232,99 @@ describe("conversation state", () => {
       ],
     }, promptCacheKey, installationId);
     expect((third.body.input as any[]).filter((item) => item.type === "reasoning")).toHaveLength(1);
+  });
+
+  test("does not guess between encrypted branches with the same visible response", () => {
+    const store = new ConversationStateStore();
+    const first = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    const assistant = { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] };
+    store.record(first.scope, [reasoning(1), assistant]);
+    store.record(first.scope, [reasoning(2), assistant]);
+
+    const next = store.prepare({
+      ...common,
+      input: [user("inspect"), assistant, user("continue")],
+    }, promptCacheKey, installationId);
+    expect((next.body.input as any[]).filter((item) => item.type === "reasoning")).toHaveLength(0);
+  });
+
+  test("does not resurrect a stopped tool call without its output", () => {
+    const store = new ConversationStateStore();
+    const first = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    store.record(first.scope, [
+      reasoning(1),
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "I will inspect it." }] },
+      { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}" },
+    ]);
+
+    const stopped = store.prepare({
+      ...common,
+      input: [
+        user("inspect"),
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "I will inspect it." }] },
+        user("continue without the tool"),
+      ],
+    }, promptCacheKey, installationId);
+
+    expect((stopped.body.input as any[]).map((item) => item.type)).toEqual(["message", "message", "message"]);
+  });
+
+  test("replays native server web-search history without creating a client tool call", () => {
+    const store = new ConversationStateStore();
+    const assistant = { type: "message", role: "assistant", content: [{ type: "output_text", text: "result" }] };
+    const first = store.prepare({ ...common, input: [user("search")] }, promptCacheKey, installationId);
+    store.record(first.scope, [
+      reasoning(1),
+      {
+        type: "web_search_call",
+        id: "ws_1",
+        status: "completed",
+        action: { type: "search", query: "OpenAI", sources: [{ type: "url", url: "https://openai.com" }] },
+      },
+      assistant,
+    ]);
+    const next = store.prepare({
+      ...common,
+      input: [user("search"), assistant, user("continue")],
+    }, promptCacheKey, installationId);
+    const replayed = next.body.input as any[];
+    expect(replayed.map((item) => item.type)).toEqual([
+      "message", "reasoning", "web_search_call", "message", "message",
+    ]);
+    expect(replayed[2].action.sources[0].url).toBe("https://openai.com");
+  });
+
+  test("replays bounded opaque reasoning captured from upstream", () => {
+    const store = new ConversationStateStore();
+    const first = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    store.record(first.scope, [
+      { type: "reasoning", id: "rs_future", encrypted_content: "future-format:v2:opaque", summary: [] },
+      { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}" },
+    ]);
+    const next = store.prepare({
+      ...common,
+      input: [
+        user("inspect"),
+        { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}" },
+        { type: "function_call_output", call_id: "call_1", output: "ok" },
+      ],
+    }, promptCacheKey, installationId);
+    expect((next.body.input as any[])[1].encrypted_content).toBe("future-format:v2:opaque");
+  });
+
+  test("serializes each item exactly once while hashing every input prefix", () => {
+    let serializations = 0;
+    const input = Array.from({ length: 160 }, (_, index) => ({
+      type: "message",
+      role: "user",
+      content: index,
+      toJSON() {
+        serializations += 1;
+        return { type: "message", role: "user", content: index };
+      },
+    }));
+    expect(inputPrefixFingerprints(input)).toHaveLength(input.length + 1);
+    expect(serializations).toBe(input.length);
   });
 });
 

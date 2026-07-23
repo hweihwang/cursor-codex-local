@@ -6,7 +6,7 @@ import { APP_DIR } from "./constants.ts";
 import { CodexAuth } from "./auth/codex-auth.ts";
 import { ensurePrivateDir } from "./fs.ts";
 import { installationId } from "./installation.ts";
-import { loadModels } from "./models.ts";
+import { loadModels, modelVariants } from "./models.ts";
 import { writeCustomApiMode } from "./runtime.ts";
 import { ProxyKeyStore } from "./security/keychain.ts";
 
@@ -74,7 +74,9 @@ export async function copyProxyKey(): Promise<void> {
 }
 
 export async function printModels(): Promise<void> {
-  for (const model of await loadModels()) process.stdout.write(`${model.publicId}\t${model.displayName}\n`);
+  for (const variant of modelVariants(await loadModels())) {
+    process.stdout.write(`${variant.publicId}\t${variant.displayName}\n`);
+  }
 }
 
 export async function setMode(mode: "local" | "builtins"): Promise<void> {

@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { isValidEncryptedReasoning, sanitizeReasoningItem } from "../src/protocol/reasoning.ts";
+import { isValidEncryptedReasoning, sanitizeReasoningItem, stripInvalidReasoning } from "../src/protocol/reasoning.ts";
 
 function signature(): string {
   const bytes = Buffer.alloc(73);
@@ -31,5 +31,17 @@ describe("encrypted reasoning", () => {
     expect(isValidEncryptedReasoning(` ${signature()}`)).toBe(false);
     expect(sanitizeReasoningItem({ type: "reasoning", id: "reasoning_1", encrypted_content: `${signature()}\n`, summary: [{ text: "summary" }] }))
       .toEqual({ type: "reasoning", summary: [{ text: "summary" }] });
+  });
+
+  test("removes every reasoning item from an invalid-reasoning retry", () => {
+    expect(stripInvalidReasoning({
+      input: [
+        { type: "reasoning", summary: [{ text: "summary only" }] },
+        { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] },
+        { type: "reasoning", encrypted_content: signature(), summary: [] },
+      ],
+    })?.input).toEqual([
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] },
+    ]);
   });
 });

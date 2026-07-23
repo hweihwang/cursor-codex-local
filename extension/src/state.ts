@@ -17,6 +17,11 @@ export interface ProxyRuntime {
   customApiMode: boolean;
 }
 
+export interface CursorApiState {
+  useOpenAIKey?: boolean;
+  openAIBaseUrl?: string | null;
+}
+
 export function liveClientIds(state: HelperState, now: number, staleMs: number): string[] {
   return Object.entries(state.clients)
     .filter(([, client]) => Number.isFinite(client.lastSeenAt) && now - client.lastSeenAt >= -staleMs && now - client.lastSeenAt <= staleMs)
@@ -40,6 +45,32 @@ export function proxyIsReady(runtime: ProxyRuntime | null, now: number, staleMs:
     && Number.isFinite(runtime.lastSeenAt)
     && now - runtime.lastSeenAt >= -staleMs
     && now - runtime.lastSeenAt <= staleMs;
+}
+
+export function proxyBaseUrl(runtime: ProxyRuntime | null): string | null {
+  if (!runtime) return null;
+  return runtime.tunnelUrl ? `${runtime.tunnelUrl.replace(/\/$/, "")}/v1` : `http://127.0.0.1:${runtime.port}/v1`;
+}
+
+export function cursorEndpointMatches(runtime: ProxyRuntime | null, value: unknown): boolean {
+  const expected = proxyBaseUrl(runtime);
+  if (!expected || typeof value !== "string") return false;
+  return normalizeEndpoint(value) === normalizeEndpoint(expected);
+}
+
+export function shouldToggleCursorApiMode(runtime: ProxyRuntime | null, current: CursorApiState | undefined, canRepair: boolean): boolean {
+  if (!canRepair || typeof current?.useOpenAIKey !== "boolean") return false;
+  return current.useOpenAIKey !== cursorEndpointMatches(runtime, current.openAIBaseUrl);
+}
+
+function normalizeEndpoint(value: string): string | null {
+  try {
+    const url = new URL(value.trim());
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password || url.search || url.hash) return null;
+    return `${url.origin}${url.pathname.replace(/\/+$/, "")}`;
+  } catch {
+    return null;
+  }
 }
 
 export function normalizeHelperState(value: unknown): HelperState {

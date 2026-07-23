@@ -36,9 +36,10 @@ describe("sanitized wire-shape compatibility fixtures", () => {
     });
     expect(result.upstream.instructions).toBeUndefined();
     expect(result.useResponsesLite).toBeTrue();
+    expect(result.sendResponsesLiteHeader).toBeFalse();
     expect(result.upstream.input).toHaveLength(3);
     expect((result.upstream.input as any[])[0].tools).toHaveLength(2);
-    expect(result.upstream.tools).toBeUndefined();
+    expect(result.upstream.tools).toEqual([{ type: "web_search", external_web_access: true }]);
     expect(result.upstream.store).toBe(false);
     expect(result.upstream.stream_options).toEqual({ reasoning_summary_delivery: "sequential_cutoff" });
     expect(result.upstream.prompt_cache_options).toEqual({ mode: "implicit", ttl: "30m" });

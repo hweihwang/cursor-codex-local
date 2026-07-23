@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import { AppError } from "../src/errors.ts";
 import { Logger } from "../src/log.ts";
-import { createRequestHandler, type ServerDependencies } from "../src/server.ts";
+import { createRequestHandler, streamRetryDelayMs, type ServerDependencies } from "../src/server.ts";
 
 function upstreamSse(events: Record<string, unknown>[]): Response {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
@@ -17,6 +18,7 @@ function dependencies(responseFactory = () => upstreamSse([
     config: { host: "127.0.0.1", port: 0, tunnel: false, defaultModel: "ccl-gpt-5.5", defaultReasoningEffort: "high", verbose: false },
     proxyKey: "secret",
     installationId: "11111111-1111-4111-8111-111111111111",
+    instanceNonce: "test-instance",
     models: [{
       slug: "gpt-5.5",
       publicId: "ccl-gpt-5.5",
@@ -43,9 +45,17 @@ function request(path: string, init: RequestInit = {}): Request {
 }
 
 describe("HTTP boundary", () => {
+  test("honors bounded upstream Retry-After separately from retry backoff", () => {
+    expect(streamRetryDelayMs(new AppError("limited", 429, "rate_limit_error", null, 30_000, true), 1)).toBe(30_000);
+    expect(streamRetryDelayMs(new AppError("limited", 429, "rate_limit_error", null, 90_000, true), 1)).toBe(60_000);
+    expect(streamRetryDelayMs(new Error("transient"), 10)).toBe(4_000);
+  });
+
   test("exposes only a non-sensitive public health route", async () => {
     const handler = createRequestHandler(dependencies());
-    expect((await handler(new Request("http://127.0.0.1/health"))).status).toBe(200);
+    const health = await handler(new Request("http://127.0.0.1/health"));
+    expect(health.status).toBe(200);
+    expect(await health.json()).toEqual({ status: "ok", instance_nonce: "test-instance" });
     expect((await handler(new Request("http://127.0.0.1/v1/models"))).status).toBe(401);
     expect((await handler(request("/settings"))).status).toBe(404);
   });
@@ -53,7 +63,13 @@ describe("HTTP boundary", () => {
   test("authenticates model discovery", async () => {
     const response = await createRequestHandler(dependencies())(request("/v1/models"));
     expect(response.status).toBe(200);
-    expect((await response.json() as any).data[0].id).toBe("ccl-gpt-5.5");
+    expect((await response.json() as any).data.map((model: any) => model.id)).toEqual([
+      "ccl-gpt-5.5",
+      "ccl-gpt-5.5-low",
+      "ccl-gpt-5.5-medium",
+      "ccl-gpt-5.5-high",
+      "ccl-gpt-5.5-xhigh",
+    ]);
   });
 
   test("streams mapped Chat chunks and a terminal marker", async () => {
@@ -78,6 +94,155 @@ describe("HTTP boundary", () => {
     const text = await response.text();
     expect(text).toContain("upstream_protocol_error");
     expect(text).toContain("before a terminal response event");
+  });
+
+  test("retries a retryable stream failure only before visible output", async () => {
+    let calls = 0;
+    const deps = dependencies(() => {
+      calls += 1;
+      return calls === 1
+        ? upstreamSse([{ type: "response.failed", response: { error: { code: "server_overloaded", message: "busy", retry_after_ms: 0 } } }])
+        : upstreamSse([
+          { type: "response.output_text.delta", item_id: "m1", delta: "recovered" },
+          { type: "response.completed", response: { status: "completed" } },
+        ]);
+    });
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(calls).toBe(2);
+    expect(text).toContain("recovered");
+    expect(text).not.toContain('"error"');
+  });
+
+  test("repairs streamed invalid reasoning and clears sticky state before retry", async () => {
+    const requests: any[] = [];
+    const deps = dependencies();
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        requests.push({ body: structuredClone(upstreamRequest.body), turnState: upstreamRequest.turnState });
+        if (requests.length === 1) {
+          upstreamRequest.onTurnState?.("poisoned-state");
+          return upstreamSse([{
+            type: "response.failed",
+            response: { error: { code: "thinking_signature_invalid", message: "invalid reasoning signature" } },
+          }]);
+        }
+        return upstreamSse([
+          { type: "response.output_text.delta", item_id: "m1", delta: "recovered" },
+          { type: "response.completed", response: { status: "completed" } },
+        ]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [reasoningItem(1), { role: "user", content: "continue" }], stream: true }),
+    }));
+    const text = await response.text();
+    const repaired = requests[1].body.input.find((item: any) => item.type === "reasoning");
+    expect(requests).toHaveLength(2);
+    expect(repaired).toBeUndefined();
+    expect(requests[1].turnState).toBeNull();
+    expect(text).toContain("recovered");
+    expect(text).not.toContain('"error"');
+  });
+
+  test("does not retry after emitting model output", async () => {
+    let calls = 0;
+    const deps = dependencies(() => {
+      calls += 1;
+      return upstreamSse([
+        { type: "response.output_text.delta", item_id: "m1", delta: "partial" },
+        { type: "response.failed", response: { error: { code: "server_overloaded", message: "busy", retry_after_ms: 0 } } },
+      ]);
+    });
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(calls).toBe(1);
+    expect(text).toContain("partial");
+    expect(text).toContain("server_overloaded");
+  });
+
+  test("prioritizes explicit cache identity and forwards host attestation", async () => {
+    let captured: any;
+    const deps = dependencies();
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        captured = upstreamRequest;
+        return upstreamSse([{ type: "response.completed", response: { status: "completed" } }]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      headers: {
+        "x-prompt-cache-key": "explicit-cache-key",
+        "x-cursor-conversation-id": "cursor-thread-1",
+        "x-codex-turn-metadata": JSON.stringify({ thread_id: "metadata-header-thread" }),
+        "x-oai-attestation": "host-issued",
+      },
+      body: JSON.stringify({
+        user: "shared-user",
+        client_metadata: { thread_id: "metadata-thread" },
+        input: [{ role: "user", content: "hi" }],
+      }),
+    }));
+    await response.text();
+    expect(captured.promptCacheKey).toBe("explicit-cache-key");
+    expect(captured.attestation).toBe("host-issued");
+  });
+
+  test("drops an oversized host attestation", async () => {
+    let captured: any;
+    const deps = dependencies();
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        captured = upstreamRequest;
+        return upstreamSse([{ type: "response.completed", response: { status: "completed" } }]);
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-oai-attestation": "x".repeat(64 * 1024 + 1) },
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }] }),
+    }));
+    await response.text();
+    expect(captured.attestation).toBeNull();
+  });
+
+  test("keeps non-ASCII body thread identities stable after cache-key normalization", async () => {
+    const keys: string[] = [];
+    const deps = dependencies();
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        keys.push(upstreamRequest.promptCacheKey);
+        return upstreamSse([{ type: "response.completed", response: { status: "completed" } }]);
+      },
+    };
+    const handler = createRequestHandler(deps);
+    const body = JSON.stringify({ client_metadata: { thread_id: "线程" }, input: [{ role: "user", content: "hi" }] });
+    await (await handler(request("/v1/chat/completions", { method: "POST", body }))).text();
+    await (await handler(request("/v1/chat/completions", { method: "POST", body }))).text();
+    expect(keys[0]).toBe(keys[1]);
+    expect(keys[0]).not.toBe("线程");
+  });
+
+  test("returns typed status and Retry-After when upstream retries are exhausted", async () => {
+    const deps = dependencies();
+    deps.upstream = {
+      start: async () => { throw new AppError("limited", 429, "rate_limit_error", "rate_limit_exceeded", 3_500, true); },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("4");
+    expect((await response.json() as any).error.type).toBe("rate_limit_error");
   });
 
   test("cancels the upstream stream when the Chat client disconnects", async () => {

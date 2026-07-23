@@ -19,6 +19,13 @@ export interface PublishedModel {
   defaultVerbosity: "low" | "medium" | "high" | null;
 }
 
+export interface PublishedModelVariant {
+  model: PublishedModel;
+  publicId: string;
+  displayName: string;
+  reasoningEffort: ReasoningEffort | null;
+}
+
 const FALLBACK: PublishedModel[] = [{
   slug: "gpt-5.5",
   publicId: "ccl-gpt-5.5",
@@ -36,6 +43,7 @@ const FALLBACK: PublishedModel[] = [{
   defaultVerbosity: "low",
 }];
 const VERBOSITIES = new Set(["low", "medium", "high"] as const);
+const CURSOR_REASONING_EFFORTS = ["low", "medium", "high", "xhigh", "max"] as const;
 
 export async function loadModels(path = CODEX_MODELS_CACHE_PATH): Promise<PublishedModel[]> {
   try {
@@ -92,12 +100,52 @@ export function modelsResponse(models: PublishedModel[]): JsonObject {
   const created = Math.floor(Date.now() / 1000);
   return {
     object: "list",
-    data: models.map((model) => ({
-      id: model.publicId,
+    data: modelVariants(models).map((variant) => ({
+      id: variant.publicId,
       object: "model",
       created,
       owned_by: "chatgpt-codex",
-      name: model.displayName,
+      name: variant.displayName,
     })),
   };
+}
+
+export function modelVariants(models: readonly PublishedModel[]): PublishedModelVariant[] {
+  const baseIds = new Set(models.map((model) => model.publicId));
+  const seen = new Set<string>();
+  const variants: PublishedModelVariant[] = [];
+  for (const model of models) {
+    if (!seen.has(model.publicId)) {
+      seen.add(model.publicId);
+      variants.push({ model, publicId: model.publicId, displayName: model.displayName, reasoningEffort: null });
+    }
+    for (const effort of CURSOR_REASONING_EFFORTS) {
+      if (!model.supportedReasoningEfforts.includes(effort)) continue;
+      const publicId = `${model.publicId}-${effort}`;
+      if (baseIds.has(publicId) || seen.has(publicId)) continue;
+      seen.add(publicId);
+      variants.push({
+        model,
+        publicId,
+        displayName: `${model.displayName} [${effortLabel(effort)}]`,
+        reasoningEffort: effort,
+      });
+    }
+  }
+  return variants;
+}
+
+export function resolveModelVariant(value: string, models: readonly PublishedModel[]): PublishedModelVariant | undefined {
+  return modelVariants(models).find((variant) => variant.publicId === value)
+    ?? models.map((model) => ({
+      model,
+      publicId: model.publicId,
+      displayName: model.displayName,
+      reasoningEffort: null,
+    })).find((variant) => variant.model.slug === value);
+}
+
+function effortLabel(effort: typeof CURSOR_REASONING_EFFORTS[number]): string {
+  if (effort === "xhigh") return "XHigh";
+  return `${effort[0]!.toUpperCase()}${effort.slice(1)}`;
 }

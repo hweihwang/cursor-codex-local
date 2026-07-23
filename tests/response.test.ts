@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { AppError } from "../src/errors.ts";
 import { ChatAccumulator } from "../src/protocol/response.ts";
 
 function deltas(chunks: Record<string, unknown>[]): Record<string, unknown>[] {
@@ -86,6 +87,59 @@ describe("Responses to Chat stream mapping", () => {
     expect(() => mapper.consume({ type: "response.failed", response: { error: { message: "bad signature" } } })).toThrow("bad signature");
   });
 
+  test("classifies streamed failures and preserves retry guidance", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    try {
+      mapper.consume({
+        type: "response.failed",
+        response: { error: { code: "rate_limit_exceeded", message: "slow down", retry_after: 2 } },
+      });
+      throw new Error("expected failure");
+    } catch (error) {
+      expect(error).toBeInstanceOf(AppError);
+      expect((error as AppError).status).toBe(429);
+      expect((error as AppError).type).toBe("rate_limit_error");
+      expect((error as AppError).retryAfterMs).toBe(2_000);
+      expect((error as AppError).retryable).toBeTrue();
+    }
+  });
+
+  test("does not retry explicit client failures", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    try {
+      mapper.consume({ type: "response.failed", status: 400, response: { error: { code: "bad_request", message: "invalid tool" } } });
+      throw new Error("expected failure");
+    } catch (error) {
+      expect((error as AppError).status).toBe(400);
+      expect((error as AppError).retryable).toBeFalse();
+    }
+  });
+
+  test("treats websocket connection limits as retryable transport fallback", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    try {
+      mapper.consume({
+        type: "response.failed",
+        status: 400,
+        response: { error: { code: "websocket_connection_limit_reached", message: "connection limit" } },
+      });
+      throw new Error("expected failure");
+    } catch (error) {
+      expect((error as AppError).code).toBe("websocket_connection_limit_reached");
+      expect((error as AppError).retryable).toBeTrue();
+    }
+  });
+
+  test("separates distinct reasoning summary sections without splitting deltas", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    mapper.consume({ type: "response.reasoning_summary_text.delta", item_id: "rs", summary_index: 0, delta: "first" });
+    mapper.consume({ type: "response.reasoning_summary_text.delta", item_id: "rs", summary_index: 0, delta: " section" });
+    const second = mapper.consume({ type: "response.reasoning_summary_text.delta", item_id: "rs", summary_index: 1, delta: "second" });
+    expect(deltas(second).at(-1)).toEqual({ reasoning_content: "\n\nsecond" });
+    mapper.consume({ type: "response.completed", response: { status: "completed" } });
+    expect((mapper.toCompletion().choices as any)[0].message.reasoning_content).toBe("first section\n\nsecond");
+  });
+
   test("streams summaries and preserves encrypted response items", () => {
     const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
     const summary = mapper.consume({
@@ -127,6 +181,16 @@ describe("Responses to Chat stream mapping", () => {
     ]);
   });
 
+  test("qualifies namespace tools only on the exact namespace boundary", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    const chunks = mapper.consume({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: { type: "function_call", call_id: "call_1", namespace: "foo", name: "foobar", arguments: "{}" },
+    });
+    expect((deltas(chunks)[1]?.tool_calls as any)[0].function.name).toBe("foo__foobar");
+  });
+
   test("keeps server tool searches as typed history without asking Cursor to execute them", () => {
     const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
     expect(mapper.consume({
@@ -142,10 +206,97 @@ describe("Responses to Chat stream mapping", () => {
     expect(completion.choices[0].message.response_items[0].call_id).toBeUndefined();
   });
 
-  test("maps refusals to visible Chat content without terminal duplication", () => {
+  test("preserves native web search calls and URL citations without a client tool call", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    expect(mapper.consume({
+      type: "response.output_item.done",
+      output_index: 0,
+      item: {
+        type: "web_search_call",
+        id: "ws_1",
+        status: "completed",
+        action: { type: "search", query: "OpenAI", sources: [{ type: "url", url: "https://openai.com" }] },
+      },
+    })).toEqual([]);
+    mapper.consume({
+      type: "response.output_text.delta",
+      item_id: "msg_1",
+      output_index: 1,
+      content_index: 0,
+      delta: "OpenAI",
+    });
+    const messageChunks = mapper.consume({
+      type: "response.output_item.done",
+      item_id: "msg_1",
+      output_index: 1,
+      item: {
+        type: "message",
+        id: "msg_1",
+        role: "assistant",
+        content: [{
+          type: "output_text",
+          text: "OpenAI",
+          annotations: [{ type: "url_citation", start_index: 0, end_index: 6, url: "https://openai.com", title: "OpenAI" }],
+        }],
+      },
+    });
+    expect(deltas(messageChunks).at(-1)).toEqual({
+      annotations: [{
+        type: "url_citation",
+        url_citation: {
+          start_index: 0,
+          end_index: 6,
+          title: "OpenAI",
+          url: "https://openai.com",
+        },
+      }],
+    });
+    mapper.consume({ type: "response.completed", response: { status: "completed", output: [] } });
+    const message = (mapper.toCompletion().choices as any)[0].message;
+    expect(message.tool_calls).toBeUndefined();
+    expect(message.annotations[0].url_citation.url).toBe("https://openai.com");
+    expect(message.response_items[0].type).toBe("web_search_call");
+    expect(message.response_items[0].action.sources[0].url).toBe("https://openai.com");
+    expect(message.response_items[1].content[0].annotations[0]).toMatchObject({
+      type: "url_citation",
+      url: "https://openai.com",
+    });
+  });
+
+  test("maps streamed URL-citation annotation events to Chat annotations", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    const chunks = mapper.consume({
+      type: "response.output_text.annotation.added",
+      item_id: "msg_1",
+      content_index: 0,
+      annotation_index: 0,
+      annotation: {
+        type: "url_citation",
+        start_index: 0,
+        end_index: 6,
+        url: "https://openai.com",
+        title: "OpenAI",
+      },
+    });
+    expect(deltas(chunks).at(-1)).toEqual({
+      annotations: [{
+        type: "url_citation",
+        url_citation: {
+          start_index: 0,
+          end_index: 6,
+          title: "OpenAI",
+          url: "https://openai.com",
+        },
+      }],
+    });
+    mapper.consume({ type: "response.completed", response: { status: "completed", output: [] } });
+    expect(((mapper.toCompletion().choices as any)[0].message.annotations)).toHaveLength(1);
+  });
+
+  test("maps refusals to Chat refusal semantics while keeping Cursor-visible content", () => {
     const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
     const chunks = mapper.consume({ type: "response.refusal.delta", item_id: "msg", content_index: 0, delta: "cannot" });
-    expect(deltas(chunks).at(-1)).toEqual({ content: "cannot" });
+    expect(deltas(chunks).at(-1)).toEqual({ content: "cannot", refusal: "cannot" });
     mapper.consume({
       type: "response.completed",
       response: {
@@ -153,7 +304,9 @@ describe("Responses to Chat stream mapping", () => {
         output: [{ type: "message", id: "msg", role: "assistant", content: [{ type: "refusal", refusal: "cannot" }] }],
       },
     });
-    expect((mapper.toCompletion().choices as any)[0].message.content).toBe("cannot");
+    const message = (mapper.toCompletion().choices as any)[0].message;
+    expect(message.content).toBe("cannot");
+    expect(message.refusal).toBe("cannot");
   });
 
   test("preserves cache-write, cache-read, and reasoning usage", () => {
@@ -180,6 +333,15 @@ describe("Responses to Chat stream mapping", () => {
     };
     expect(mapper.toCompletion().usage).toEqual(expected);
     expect(chunks.at(-1)?.usage).toEqual(expected);
+  });
+
+  test("maps content-filter incompletion without degrading it to length", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    const chunks = mapper.consume({
+      type: "response.incomplete",
+      response: { status: "incomplete", incomplete_details: { reason: "content_filter" } },
+    });
+    expect((chunks.at(-1)?.choices as any)[0].finish_reason).toBe("content_filter");
   });
 
   test("keeps simultaneous text content indexes distinct", () => {

@@ -21,6 +21,10 @@
       {
         "command": "cursorCodexLocal.copyBaseUrl",
         "title": "Cursor Codex Local: Copy OpenAI Base URL"
+      },
+      {
+        "command": "cursorCodexLocal.repairBaseUrl",
+        "title": "Cursor Codex Local: Repair OpenAI Base URL"
       }
     ]
   }

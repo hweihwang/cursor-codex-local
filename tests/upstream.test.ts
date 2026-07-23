@@ -26,6 +26,9 @@ describe("Codex upstream", () => {
     expect(headers.get("session_id")).toBe("conversation");
     expect(headers.get("session-id")).toBe("conversation");
     expect(headers.get("x-codex-installation-id")).toBe("installation");
+    expect(headers.get("openai-beta")).toBeNull();
+    expect(headers.get("originator")).toBe("cursor_codex_local");
+    expect(headers.get("user-agent")).toStartWith("cursor-codex-local/0.1.1 (");
   });
 
   test("retries explicit invalid reasoning once without poisoned content", async () => {
@@ -43,7 +46,7 @@ describe("Codex upstream", () => {
       installationId: "installation",
     });
     expect(bodies).toHaveLength(2);
-    expect(bodies[1].input).toEqual([{ type: "reasoning", summary: [{ text: "summary" }] }]);
+    expect(bodies[1].input).toEqual([]);
   });
 
   test("replays turn state and current turn metadata headers", async () => {
@@ -67,6 +70,7 @@ describe("Codex upstream", () => {
       installationId: "installation",
       turnState: "sticky-1",
       useResponsesLite: true,
+      attestation: "host-issued-attestation",
     });
     const headers = new Headers(request?.headers);
     expect(headers.get("x-codex-turn-state")).toBe("sticky-1");
@@ -76,11 +80,60 @@ describe("Codex upstream", () => {
     expect(headers.get("session_id")).toBe("session-1");
     expect(headers.get("thread-id")).toBe("thread-1");
     expect(headers.get("x-openai-internal-codex-responses-lite")).toBe("true");
+    expect(headers.get("x-oai-attestation")).toBe("host-issued-attestation");
+  });
+
+  test("retries transient HTTP failures before exposing a response", async () => {
+    let calls = 0;
+    const delays: number[] = [];
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, {
+      maxRetries: 2,
+      sleepFn: async (milliseconds) => { delays.push(milliseconds); },
+      fetchFn: async () => {
+        calls += 1;
+        return calls === 1
+          ? new Response("busy", { status: 503, headers: { "retry-after-ms": "7" } })
+          : new Response("ok", { status: 200 });
+      },
+    });
+    const response = await upstream.start({ body: { input: [] }, promptCacheKey: "conversation", installationId: "installation" });
+    expect(response.status).toBe(200);
+    expect(calls).toBe(2);
+    expect(delays).toEqual([7]);
+  });
+
+  test("preserves retry guidance when transient HTTP retries are exhausted", async () => {
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, {
+      maxRetries: 0,
+      fetchFn: async () => new Response("limited", { status: 429, headers: { "retry-after": "3" } }),
+    });
+    try {
+      await upstream.start({ body: { input: [] }, promptCacheKey: "conversation", installationId: "installation" });
+      throw new Error("expected rate limit");
+    } catch (error) {
+      expect((error as any).status).toBe(429);
+      expect((error as any).retryAfterMs).toBe(3_000);
+    }
+  });
+
+  test("preserves model-gating errors verbatim", async () => {
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, async () => Response.json({
+      error: { message: "Model not found gpt-example-free-1p-123" },
+    }, { status: 404 }));
+    try {
+      await upstream.start({ body: { input: [] }, promptCacheKey: "conversation", installationId: "installation" });
+      throw new Error("expected model-gating failure");
+    } catch (error) {
+      expect((error as Error).message).toBe("Model not found gpt-example-free-1p-123");
+    }
   });
 
   test("repairs orphan reasoning ids and clears cached state before retry", async () => {
     const bodies: any[] = [];
-    let cleared = 0;
+    let callbackBody: any;
     const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
     const upstream = new CodexUpstream(auth, async (_url, init) => {
       bodies.push(JSON.parse(String(init?.body)));
@@ -92,14 +145,41 @@ describe("Codex upstream", () => {
       body: { input: [{ type: "reasoning", id: "rs_1", summary: [{ text: "summary" }] }] },
       promptCacheKey: "conversation",
       installationId: "installation",
-      onInvalidReasoning: () => cleared += 1,
+      onInvalidReasoning: (body) => { callbackBody = body; },
     });
-    expect(cleared).toBe(1);
-    expect(bodies[1].input).toEqual([{ type: "reasoning", summary: [{ text: "summary" }] }]);
+    expect(callbackBody).toEqual(bodies[1]);
+    expect(bodies[1].input).toEqual([]);
+  });
+
+  test("repairs a cold-cache summary-only reasoning echo", async () => {
+    const bodies: any[] = [];
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, async (_url, init) => {
+      const body = JSON.parse(String(init?.body));
+      bodies.push(body);
+      return bodies.length === 1
+        ? Response.json({ error: { message: "Missing required parameter: input[0].encrypted_content" } }, { status: 400 })
+        : new Response("ok", { status: 200 });
+    });
+    await upstream.start({
+      body: {
+        input: [
+          { type: "reasoning", summary: [{ type: "summary_text", text: "thinking" }] },
+          { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] },
+        ],
+      },
+      promptCacheKey: "conversation",
+      installationId: "installation",
+    });
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].input).toEqual([
+      { type: "message", role: "assistant", content: [{ type: "output_text", text: "answer" }] },
+    ]);
   });
 
   test("falls back from unsupported implicit cache controls and remembers the endpoint capability", async () => {
     const bodies: any[] = [];
+    const diagnostics: any[] = [];
     const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
     const upstream = new CodexUpstream(auth, async (_url, init) => {
       const body = JSON.parse(String(init?.body));
@@ -116,12 +196,17 @@ describe("Codex upstream", () => {
       },
       promptCacheKey: "conversation",
       installationId: "installation",
+      onDiagnostics: (value: unknown) => diagnostics.push(value),
     };
     expect((await upstream.start(request)).status).toBe(200);
     expect((await upstream.start(request)).status).toBe(200);
     expect(bodies).toHaveLength(3);
     expect(bodies.map((body) => !!body.prompt_cache_options)).toEqual([true, false, false]);
     expect(bodies.every((body) => body.prompt_cache_key === "conversation")).toBeTrue();
+    expect(diagnostics).toEqual([
+      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLite: false, turnStateReused: false },
+      { transport: "http", cacheMode: "key-only", cacheFallback: true, responsesLite: false, turnStateReused: false },
+    ]);
   });
 
   test("does not silently discard explicit cache controls", async () => {

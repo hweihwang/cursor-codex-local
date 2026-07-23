@@ -23,10 +23,12 @@ export class IdentifierMap {
   private readonly forward = new Map<string, string>();
   private readonly reverse = new Map<string, string>();
 
+  constructor(private readonly normalizeBase: (value: string) => string = shortenIdentifier) {}
+
   normalize(value: string): string {
     const known = this.forward.get(value);
     if (known) return known;
-    const base = shortenIdentifier(value);
+    const base = this.normalizeBase(value);
     let candidate = base;
     let collision = 0;
     while (this.reverse.has(candidate) && this.reverse.get(candidate) !== value) {
@@ -39,7 +41,30 @@ export class IdentifierMap {
     return candidate;
   }
 
+  normalizeWire(value: string): string {
+    return this.reverse.has(value) ? value : this.normalize(value);
+  }
+
+  alias(value: string, normalized: string): boolean {
+    const known = this.forward.get(value);
+    if (known) return known === normalized;
+    const original = this.reverse.get(normalized);
+    if (original && original !== value) return false;
+    this.forward.set(value, normalized);
+    this.reverse.set(normalized, value);
+    return true;
+  }
+
   original(value: string): string {
     return this.reverse.get(value) ?? value;
   }
+
+  reverseMappings(): Map<string, string> {
+    return new Map(this.reverse);
+  }
+}
+
+export function qualifyToolName(namespace: string, name: string): string {
+  const prefix = namespace.endsWith("__") ? namespace : `${namespace}__`;
+  return name.startsWith(prefix) ? name : `${prefix}${name}`;
 }

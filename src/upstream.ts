@@ -1,5 +1,8 @@
+import { arch, platform, release } from "node:os";
 import { APP_NAME, APP_VERSION, CODEX_RESPONSES_URL, UPSTREAM_HEADERS_TIMEOUT_MS } from "./constants.ts";
 import { AppError } from "./errors.ts";
+import { isInvalidReasoningFailure, stripInvalidReasoning } from "./protocol/reasoning.ts";
+import { ResponsesWebSocketPool, type WebSocketFactory } from "./responses-websocket.ts";
 import type { CodexAuth } from "./auth/codex-auth.ts";
 import type { JsonObject } from "./types.ts";
 
@@ -10,7 +13,18 @@ export interface UpstreamRequest {
   turnState?: string | null;
   useResponsesLite?: boolean;
   signal?: AbortSignal;
-  onInvalidReasoning?: () => void;
+  onInvalidReasoning?: (repairedBody: JsonObject) => void;
+  onTurnState?: (value: string) => void;
+  attestation?: string | null;
+  onDiagnostics?: (diagnostics: UpstreamDiagnostics) => void;
+}
+
+export interface UpstreamDiagnostics {
+  transport: "http" | "websocket";
+  cacheMode: "implicit" | "explicit" | "retention-24h" | "retention-memory" | "key-only" | "off";
+  cacheFallback: boolean;
+  responsesLite: boolean;
+  turnStateReused: boolean;
 }
 
 export interface UpstreamTransport {
@@ -18,104 +32,169 @@ export interface UpstreamTransport {
 }
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+type SleepFn = (milliseconds: number, signal?: AbortSignal) => Promise<void>;
+
+export interface CodexUpstreamOptions {
+  fetchFn?: FetchFn;
+  maxRetries?: number;
+  sleepFn?: SleepFn;
+  webSocketFactory?: WebSocketFactory | null;
+}
 
 export class CodexUpstream implements UpstreamTransport {
   private readonly implicitCacheControlsSupported = new Map<string, boolean>();
+  private readonly fetchFn: FetchFn;
+  private readonly maxRetries: number;
+  private readonly sleepFn: SleepFn;
+  private readonly webSocketPool: ResponsesWebSocketPool | null;
 
   constructor(
     private readonly auth: CodexAuth,
-    private readonly fetchFn: FetchFn = fetch,
-  ) {}
+    options: CodexUpstreamOptions | FetchFn = {},
+  ) {
+    if (typeof options === "function") {
+      this.fetchFn = options;
+      this.maxRetries = 5;
+      this.sleepFn = sleepWithSignal;
+      this.webSocketPool = null;
+    } else {
+      this.fetchFn = options.fetchFn ?? fetch;
+      this.maxRetries = options.maxRetries ?? 5;
+      this.sleepFn = options.sleepFn ?? sleepWithSignal;
+      const webSocketFactory = options.webSocketFactory === undefined
+        ? options.fetchFn === undefined ? nativeWebSocketFactory : null
+        : options.webSocketFactory;
+      this.webSocketPool = webSocketFactory
+        ? new ResponsesWebSocketPool(websocketUrl(CODEX_RESPONSES_URL), webSocketFactory)
+        : null;
+    }
+  }
 
   async start(request: UpstreamRequest): Promise<Response> {
     const requestedBody = request.body;
-    const cacheFallback = implicitCacheFallback(requestedBody);
+    let cacheFallback = implicitCacheFallback(requestedBody);
     const cacheKey = cacheCapabilityKey(requestedBody);
     let body = cacheKey && this.implicitCacheControlsSupported.get(cacheKey) === false && cacheFallback ? cacheFallback : requestedBody;
     let usedCacheFallback = body !== requestedBody;
     let snapshot = await this.auth.freshSnapshot();
-    let response = await this.dispatch({ ...request, body }, snapshot.accessToken, snapshot.accountId);
+    const websocket = await this.startWebSocket({ ...request, body }, snapshot.accessToken, snapshot.accountId);
+    if (websocket) {
+      return this.success(request, websocket.response, websocket.body, usedCacheFallback || websocket.body !== body);
+    }
+    let response = await this.dispatchWithRetries({ ...request, body }, snapshot.accessToken, snapshot.accountId);
     if (response.status === 401) {
       await response.body?.cancel().catch(() => {});
       snapshot = await this.auth.refreshAfterUnauthorized(snapshot.accessToken);
-      response = await this.dispatch({ ...request, body }, snapshot.accessToken, snapshot.accountId);
+      response = await this.dispatchWithRetries({ ...request, body }, snapshot.accessToken, snapshot.accountId);
     }
     if (response.ok) {
       if (cacheFallback && cacheKey) this.implicitCacheControlsSupported.set(cacheKey, !usedCacheFallback);
-      return response;
+      return this.success(request, response, body, usedCacheFallback);
     }
 
     let detail = await safeErrorDetail(response);
-    if (response.status === 400 && isInvalidReasoningError(detail)) {
-      const repaired = stripEncryptedReasoning(body);
+    if (response.status === 400 && isInvalidReasoningFailure(detail)) {
+      const repaired = stripInvalidReasoning(body);
       if (repaired) {
-        request.onInvalidReasoning?.();
-        response = await this.dispatch({ ...request, body: repaired }, snapshot.accessToken, snapshot.accountId);
+        request.onInvalidReasoning?.(repaired);
+        response = await this.dispatchWithRetries({ ...request, body: repaired }, snapshot.accessToken, snapshot.accountId);
         body = repaired;
+        cacheFallback = implicitCacheFallback(body);
         if (response.ok) {
           if (cacheFallback && cacheKey) this.implicitCacheControlsSupported.set(cacheKey, !usedCacheFallback);
-          return response;
+          return this.success(request, response, body, usedCacheFallback);
         }
         detail = await safeErrorDetail(response);
       }
     }
     if (response.status === 400 && cacheFallback && !usedCacheFallback) {
-      response = await this.dispatch({ ...request, body: cacheFallback }, snapshot.accessToken, snapshot.accountId);
+      response = await this.dispatchWithRetries({ ...request, body: cacheFallback }, snapshot.accessToken, snapshot.accountId);
       body = cacheFallback;
       usedCacheFallback = true;
       if (response.ok) {
         if (cacheKey) this.implicitCacheControlsSupported.set(cacheKey, false);
-        return response;
+        return this.success(request, response, body, usedCacheFallback);
       }
       detail = await safeErrorDetail(response);
-      if (response.status === 400 && isInvalidReasoningError(detail)) {
-        const repaired = stripEncryptedReasoning(body);
+      if (response.status === 400 && isInvalidReasoningFailure(detail)) {
+        const repaired = stripInvalidReasoning(body);
         if (repaired) {
-          request.onInvalidReasoning?.();
-          response = await this.dispatch({ ...request, body: repaired }, snapshot.accessToken, snapshot.accountId);
+          request.onInvalidReasoning?.(repaired);
+          response = await this.dispatchWithRetries({ ...request, body: repaired }, snapshot.accessToken, snapshot.accountId);
           if (response.ok) {
             if (cacheKey) this.implicitCacheControlsSupported.set(cacheKey, false);
-            return response;
+            return this.success(request, response, repaired, usedCacheFallback);
           }
           detail = await safeErrorDetail(response);
         }
       }
     }
-    throw upstreamError(response.status, detail, response.headers.get("x-request-id"));
+    throw upstreamError(response.status, detail, response.headers.get("x-request-id"), retryAfterMs(response.headers));
+  }
+
+  close(): void {
+    this.webSocketPool?.close();
+  }
+
+  private success(request: UpstreamRequest, response: Response, body: JsonObject, cacheFallback: boolean): Response {
+    request.onDiagnostics?.({
+      transport: response.headers.get("x-codex-upstream-transport") === "websocket" ? "websocket" : "http",
+      cacheMode: promptCacheMode(body),
+      cacheFallback,
+      responsesLite: request.useResponsesLite === true,
+      turnStateReused: !!request.turnState,
+    });
+    return response;
+  }
+
+  private async startWebSocket(
+    request: UpstreamRequest,
+    accessToken: string,
+    accountId: string,
+  ): Promise<{ response: Response; body: JsonObject } | null> {
+    if (!this.webSocketPool) return null;
+    const body = websocketCandidate(request.body);
+    if (!body) return null;
+    const response = await this.webSocketPool.start({
+      key: `${accountId}\0${String(request.body.model ?? "")}\0${request.promptCacheKey}`,
+      body,
+      headers: this.requestHeaders(request, accessToken, accountId, true),
+      authKey: `${accountId}\0${accessToken}`,
+      turnState: request.turnState,
+      useResponsesLite: request.useResponsesLite,
+      signal: request.signal,
+      onTurnState: request.onTurnState,
+    });
+    return response ? { response, body } : null;
+  }
+
+  private async dispatchWithRetries(request: UpstreamRequest, accessToken: string, accountId: string): Promise<Response> {
+    for (let attempt = 0; ; attempt += 1) {
+      let response: Response;
+      try {
+        response = await this.dispatch(request, accessToken, accountId);
+      } catch (error) {
+        if (attempt >= this.maxRetries || request.signal?.aborted || !isRetryableDispatchError(error)) throw error;
+        await this.sleepFn(backoffMs(attempt + 1), request.signal);
+        continue;
+      }
+      if (!isRetryableStatus(response.status) || attempt >= this.maxRetries) return response;
+      const delay = retryAfterMs(response.headers) ?? backoffMs(attempt + 1);
+      await response.body?.cancel("retrying transient upstream response").catch(() => {});
+      await this.sleepFn(delay, request.signal);
+    }
   }
 
   private async dispatch(request: UpstreamRequest, accessToken: string, accountId: string): Promise<Response> {
     const timeout = new AbortController();
-    const timer = setTimeout(() => timeout.abort(new AppError("Codex response-header timeout", 504, "timeout_error")), UPSTREAM_HEADERS_TIMEOUT_MS);
+    const timer = setTimeout(() => timeout.abort(new AppError("Codex response-header timeout", 504, "timeout_error", null, null, true)), UPSTREAM_HEADERS_TIMEOUT_MS);
     const abort = () => timeout.abort(request.signal?.reason);
     request.signal?.addEventListener("abort", abort, { once: true });
     if (request.signal?.aborted) abort();
     try {
-      const metadata = asObject(request.body.client_metadata);
-      const turnMetadata = stringValue(metadata?.["x-codex-turn-metadata"]);
-      const windowId = stringValue(metadata?.["x-codex-window-id"]);
-      const sessionId = stringValue(metadata?.session_id) ?? request.promptCacheKey;
-      const threadId = stringValue(metadata?.thread_id) ?? sessionId;
-      const headers: Record<string, string> = {
-        accept: "text/event-stream",
-        authorization: `Bearer ${accessToken}`,
-        "chatgpt-account-id": accountId,
-        "content-type": "application/json",
-        "openai-beta": "responses=experimental",
-        originator: "codex_cli_rs",
-        "session-id": sessionId,
-        session_id: sessionId,
-        "thread-id": threadId,
-        "user-agent": `${APP_NAME}/${APP_VERSION}`,
-        "x-codex-installation-id": request.installationId,
-      };
-      if (request.turnState) headers["x-codex-turn-state"] = request.turnState;
-      if (request.useResponsesLite) headers["x-openai-internal-codex-responses-lite"] = "true";
-      if (turnMetadata) headers["x-codex-turn-metadata"] = turnMetadata;
-      if (windowId) headers["x-codex-window-id"] = windowId;
       return await this.fetchFn(CODEX_RESPONSES_URL, {
         method: "POST",
-        headers,
+        headers: this.requestHeaders(request, accessToken, accountId, false),
         body: JSON.stringify(request.body),
         signal: timeout.signal,
       });
@@ -127,25 +206,37 @@ export class CodexUpstream implements UpstreamTransport {
       request.signal?.removeEventListener("abort", abort);
     }
   }
-}
 
-function stripEncryptedReasoning(body: JsonObject): JsonObject | null {
-  if (!Array.isArray(body.input)) return null;
-  let changed = false;
-  const input: unknown[] = [];
-  for (const value of body.input) {
-    const item = value as JsonObject;
-    if (item?.type !== "reasoning" || (!("encrypted_content" in item) && !("id" in item))) {
-      input.push(value);
-      continue;
+  private requestHeaders(request: UpstreamRequest, accessToken: string, accountId: string, websocket: boolean): Record<string, string> {
+    const metadata = asObject(request.body.client_metadata);
+    const turnMetadata = stringValue(metadata?.["x-codex-turn-metadata"]);
+    const windowId = stringValue(metadata?.["x-codex-window-id"]);
+    const sessionId = stringValue(metadata?.session_id) ?? request.promptCacheKey;
+    const threadId = stringValue(metadata?.thread_id) ?? sessionId;
+    const headers: Record<string, string> = {
+      authorization: `Bearer ${accessToken}`,
+      "chatgpt-account-id": accountId,
+      originator: APP_NAME.replaceAll("-", "_"),
+      "session-id": sessionId,
+      session_id: sessionId,
+      "thread-id": threadId,
+      "user-agent": `${APP_NAME}/${APP_VERSION} (${platform()} ${release()}; ${arch()})`,
+      "x-codex-installation-id": request.installationId,
+    };
+    if (websocket) {
+      headers["openai-beta"] = "responses_websockets=2026-02-06";
+      headers["x-client-request-id"] = threadId;
+    } else {
+      headers.accept = "text/event-stream";
+      headers["content-type"] = "application/json";
+      if (request.turnState) headers["x-codex-turn-state"] = request.turnState;
+      if (request.useResponsesLite) headers["x-openai-internal-codex-responses-lite"] = "true";
     }
-    changed = true;
-    const clone = { ...item };
-    delete clone.encrypted_content;
-    delete clone.id;
-    if (Array.isArray(clone.summary) && clone.summary.length) input.push(clone);
+    if (request.attestation) headers["x-oai-attestation"] = request.attestation;
+    if (turnMetadata) headers["x-codex-turn-metadata"] = turnMetadata;
+    if (windowId) headers["x-codex-window-id"] = windowId;
+    return headers;
   }
-  return changed ? { ...body, input } : null;
 }
 
 function implicitCacheFallback(body: JsonObject): JsonObject | null {
@@ -177,13 +268,13 @@ function hasPromptCacheBreakpoint(input: unknown): boolean {
   });
 }
 
-function isInvalidReasoningError(detail: string): boolean {
-  const lower = detail.toLowerCase();
-  return lower.includes("thinking_signature_invalid")
-    || lower.includes("invalid reasoning")
-    || lower.includes("encrypted_content")
-    || (lower.includes("item with id") && lower.includes("not found"))
-    || lower.includes("items are not persisted when store is set to false");
+function promptCacheMode(body: JsonObject): UpstreamDiagnostics["cacheMode"] {
+  const options = asObject(body.prompt_cache_options);
+  if (options) return options.mode === "explicit" ? "explicit" : "implicit";
+  if (hasPromptCacheBreakpoint(body.input)) return "explicit";
+  if (body.prompt_cache_retention === "24h") return "retention-24h";
+  if (body.prompt_cache_retention === "in_memory") return "retention-memory";
+  return stringValue(body.prompt_cache_key) ? "key-only" : "off";
 }
 
 async function safeErrorDetail(response: Response): Promise<string> {
@@ -199,12 +290,74 @@ async function safeErrorDetail(response: Response): Promise<string> {
   }
 }
 
-function upstreamError(status: number, detail: string, requestId: string | null): AppError {
+function upstreamError(status: number, detail: string, requestId: string | null, retryAfter: number | null): AppError {
   const message = requestId ? `${detail} (request id ${requestId})` : detail;
   const type = status === 401 || status === 403 ? "authentication_error"
     : status === 429 ? "rate_limit_error"
       : status >= 500 ? "server_error" : "invalid_request_error";
-  return new AppError(message, status, type);
+  return new AppError(message, status, type, null, retryAfter, isRetryableStatus(status));
+}
+
+function isRetryableStatus(status: number): boolean {
+  return status === 408 || status === 409 || status === 425 || status === 429 || status >= 500;
+}
+
+function isRetryableDispatchError(error: unknown): boolean {
+  if (error instanceof AppError) return error.retryable || error.status >= 500;
+  return !(error instanceof DOMException && error.name === "AbortError");
+}
+
+function retryAfterMs(headers: Headers): number | null {
+  const millisecondsValue = headers.get("retry-after-ms");
+  const milliseconds = millisecondsValue === null ? Number.NaN : Number(millisecondsValue);
+  if (Number.isFinite(milliseconds) && milliseconds >= 0) return Math.min(milliseconds, 60_000);
+  const value = headers.get("retry-after");
+  if (!value) return null;
+  const seconds = Number(value);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1_000, 60_000);
+  const date = Date.parse(value);
+  return Number.isFinite(date) ? Math.min(Math.max(0, date - Date.now()), 60_000) : null;
+}
+
+function backoffMs(attempt: number): number {
+  return Math.min(250 * (2 ** Math.max(0, attempt - 1)), 4_000);
+}
+
+function sleepWithSignal(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(done, milliseconds);
+    const abort = () => {
+      clearTimeout(timer);
+      signal?.removeEventListener("abort", abort);
+      reject(signal?.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    function done(): void {
+      signal?.removeEventListener("abort", abort);
+      resolve();
+    }
+    signal?.addEventListener("abort", abort, { once: true });
+  });
+}
+
+function websocketCandidate(body: JsonObject): JsonObject | null {
+  if (body.stream !== true || (body.tool_choice !== undefined && typeof body.tool_choice !== "string")) return null;
+  if (hasPromptCacheBreakpoint(body.input)) return null;
+  if (body.prompt_cache_options === undefined && body.prompt_cache_retention === undefined) return body;
+  const fallback = implicitCacheFallback(body);
+  if (!fallback || fallback.prompt_cache_options !== undefined || fallback.prompt_cache_retention !== undefined) return null;
+  return fallback;
+}
+
+function websocketUrl(httpUrl: string): string {
+  const url = new URL(httpUrl);
+  url.protocol = url.protocol === "https:" ? "wss:" : "ws:";
+  return url.toString();
+}
+
+function nativeWebSocketFactory(url: string, options: Bun.WebSocketOptions): WebSocket {
+  const Constructor = WebSocket as unknown as new (target: string, init: Bun.WebSocketOptions) => WebSocket;
+  return new Constructor(url, options);
 }
 
 function asObject(value: unknown): JsonObject | null {

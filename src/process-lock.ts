@@ -16,8 +16,10 @@ export async function acquireProcessLock(path = PROCESS_LOCK_PATH): Promise<() =
   await ensurePrivateDir(dirname(path));
   const owner = { pid: process.pid, token: crypto.randomUUID() };
   for (let attempt = 0; attempt < 100; attempt += 1) {
+    let created = false;
     try {
       await mkdir(path, { mode: 0o700 });
+      created = true;
       await writeFile(join(path, "owner.json"), JSON.stringify(owner), { mode: 0o600 });
       const verified = await readOwner(path);
       if (verified?.token !== owner.token) throw new Error("process lock ownership was lost during acquisition");
@@ -25,6 +27,10 @@ export async function acquireProcessLock(path = PROCESS_LOCK_PATH): Promise<() =
         if ((await readOwner(path))?.token === owner.token) await rm(path, { recursive: true, force: true });
       };
     } catch (error) {
+      if (created) {
+        await rm(path, { recursive: true, force: true }).catch(() => {});
+        throw error;
+      }
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const existing = await readOwner(path);
       if (existing && isAlive(existing.pid)) {

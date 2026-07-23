@@ -45,7 +45,7 @@ export async function* parseSse(
       if (payload) {
         if (payload !== "[DONE]") yield parsePayload(payload);
       } else if (!buffer.trimStart().startsWith(":")) {
-        throw new AppError("upstream ended with an incomplete SSE event", 502, "upstream_protocol_error");
+        throw new AppError("upstream ended with an incomplete SSE event", 502, "upstream_protocol_error", null, null, true);
       }
     }
     completed = true;
@@ -101,7 +101,7 @@ async function readWithTimeout(
   const timeout = new Promise<never>((_, reject) => {
     timer = setTimeout(() => {
       void reader.cancel("upstream event timeout").catch(() => {});
-      reject(new AppError(`upstream SSE event timeout after ${timeoutMs}ms`, 504, "timeout_error"));
+      reject(new AppError(`upstream SSE event timeout after ${timeoutMs}ms`, 504, "timeout_error", null, null, true));
     }, timeoutMs);
     if (signal) {
       onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));

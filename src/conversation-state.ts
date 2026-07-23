@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
+import { CONVERSATION_MEMORY_TTL_MS, TURN_STATE_TTL_MS } from "./constants.ts";
 import { sanitizeReasoningItem } from "./protocol/reasoning.ts";
 import type { JsonObject } from "./types.ts";
 
-const ENTRY_TTL_MS = 60 * 60 * 1_000;
 const MAX_ENTRIES = 128;
 const MAX_TURNS_PER_ENTRY = 128;
 const MAX_BYTES_PER_ENTRY = 32 * 1024 * 1024;
@@ -22,6 +22,7 @@ interface StateEntry {
   currentTurnId: string;
   turnStartedAt: number;
   turnState: string | null;
+  turnStateCapturedAt: number | null;
   turns: ReplayTurn[];
   bytes: number;
 }
@@ -41,21 +42,23 @@ export interface PreparedConversation {
 export class ConversationStateStore {
   private readonly entries = new Map<string, StateEntry>();
 
+  constructor(private readonly now: () => number = Date.now) {}
+
   prepare(body: JsonObject, promptCacheKey: string, installationId: string): PreparedConversation {
-    const now = Date.now();
+    const now = this.now();
     this.purge(now);
     const input = objectArray(body.input);
-    const history = historyItems(input);
-    const requestFingerprint = inputFingerprint(history);
+    const prefixFingerprints = inputPrefixFingerprints(input);
+    const requestFingerprint = prefixFingerprints[input.length]!;
     let lastUserIndex = -1;
-    for (let index = history.length - 1; index >= 0; index -= 1) {
-      const item = history[index]!;
+    for (let index = input.length - 1; index >= historyStart(input); index -= 1) {
+      const item = input[index]!;
       if (item.role === "user" && (item.type === undefined || item.type === "message")) {
         lastUserIndex = index;
         break;
       }
     }
-    const turnId = inputFingerprint(history.slice(0, lastUserIndex >= 0 ? lastUserIndex + 1 : history.length));
+    const turnId = prefixFingerprints[lastUserIndex >= 0 ? lastUserIndex + 1 : input.length]!;
     const key = `${String(body.model ?? "")}\0${promptCacheKey}`;
     const scope = { key, requestFingerprint, turnId };
     const entry = this.entries.get(key) ?? {
@@ -63,6 +66,7 @@ export class ConversationStateStore {
       currentTurnId: turnId,
       turnStartedAt: now,
       turnState: null,
+      turnStateCapturedAt: null,
       turns: [],
       bytes: 0,
     };
@@ -70,11 +74,13 @@ export class ConversationStateStore {
       entry.currentTurnId = turnId;
       entry.turnStartedAt = now;
       entry.turnState = null;
+      entry.turnStateCapturedAt = null;
     }
+    const turnState = currentTurnState(entry, now);
     entry.lastSeenAt = now;
     this.entries.set(key, entry);
 
-    const replayed = applyReplay(input, entry.turns);
+    const replayed = applyReplay(input, entry.turns, prefixFingerprints);
     const suppliedMetadata = asObject(body.client_metadata) ? { ...asObject(body.client_metadata)! } : {};
     const suppliedWindowId = suppliedMetadata["x-codex-window-id"] ?? suppliedMetadata.window_id;
     const windowId = typeof suppliedWindowId === "string" && /^[\x20-\x7e]{1,256}$/.test(suppliedWindowId)
@@ -102,16 +108,18 @@ export class ConversationStateStore {
     return {
       body: { ...body, input: replayed, client_metadata: clientMetadata },
       scope,
-      turnState: entry.turnState,
+      turnState,
     };
   }
 
   captureTurnState(scope: ConversationScope, value: string | null): void {
     if (!value || value.length > 64 * 1024) return;
     const entry = this.entries.get(scope.key);
-    if (!entry || entry.currentTurnId !== scope.turnId || entry.turnState) return;
+    const now = this.now();
+    if (!entry || entry.currentTurnId !== scope.turnId || currentTurnState(entry, now)) return;
     entry.turnState = value;
-    entry.lastSeenAt = Date.now();
+    entry.turnStateCapturedAt = now;
+    entry.lastSeenAt = now;
   }
 
   record(scope: ConversationScope, rawItems: readonly JsonObject[]): void {
@@ -139,7 +147,7 @@ export class ConversationStateStore {
     while (entry.turns.length > MAX_TURNS_PER_ENTRY || entry.bytes > MAX_BYTES_PER_ENTRY) {
       entry.bytes -= entry.turns.shift()?.bytes ?? 0;
     }
-    entry.lastSeenAt = Date.now();
+    entry.lastSeenAt = this.now();
     this.purge(entry.lastSeenAt);
   }
 
@@ -149,12 +157,13 @@ export class ConversationStateStore {
     entry.turns = [];
     entry.bytes = 0;
     entry.turnState = null;
-    entry.lastSeenAt = Date.now();
+    entry.turnStateCapturedAt = null;
+    entry.lastSeenAt = this.now();
   }
 
   private purge(now: number): void {
     for (const [key, entry] of this.entries) {
-      if (now - entry.lastSeenAt > ENTRY_TTL_MS) this.entries.delete(key);
+      if (now - entry.lastSeenAt > CONVERSATION_MEMORY_TTL_MS) this.entries.delete(key);
     }
     let totalBytes = [...this.entries.values()].reduce((total, entry) => total + entry.bytes, 0);
     if (this.entries.size <= MAX_ENTRIES && totalBytes <= MAX_TOTAL_BYTES) return;
@@ -167,14 +176,50 @@ export class ConversationStateStore {
   }
 }
 
-function applyReplay(input: JsonObject[], turns: ReplayTurn[]): JsonObject[] {
+function currentTurnState(entry: StateEntry, now: number): string | null {
+  if (
+    !entry.turnState
+    || entry.turnStateCapturedAt === null
+    || now - entry.turnStateCapturedAt < 0
+    || now - entry.turnStateCapturedAt > TURN_STATE_TTL_MS
+  ) {
+    entry.turnState = null;
+    entry.turnStateCapturedAt = null;
+  }
+  return entry.turnState;
+}
+
+function applyReplay(input: JsonObject[], turns: ReplayTurn[], prefixFingerprints: readonly string[]): JsonObject[] {
   const insertions = new Map<number, JsonObject[]>();
-  const existingCallIds = new Set(input.flatMap((item) => isClientToolCall(item) && typeof item.call_id === "string" ? [item.call_id] : []));
+  const removals = new Set<number>();
+  const currentCallIds = new Set(input.flatMap((item) => isClientToolCall(item) && typeof item.call_id === "string" ? [item.call_id] : []));
+  const currentOutputIds = new Set(input.flatMap((item) => isClientToolOutput(item) && typeof item.call_id === "string" ? [item.call_id] : []));
+  const existingCallIds = new Set(currentCallIds);
   const existingReasoning = new Set(input.flatMap((item) => item.type === "reasoning" && typeof item.encrypted_content === "string" ? [item.encrypted_content] : []));
   const existingItems = new Set(input.map((item) => JSON.stringify(item)));
+  const anchorsByFingerprint = new Map<string, number[]>();
+  for (let index = 0; index < input.length; index += 1) {
+    const fingerprint = prefixFingerprints[index]!;
+    const anchors = anchorsByFingerprint.get(fingerprint);
+    if (anchors) anchors.push(index);
+    else anchorsByFingerprint.set(fingerprint, [index]);
+  }
+  const candidates: Array<{ turn: ReplayTurn; anchor: number }> = [];
   for (const turn of turns) {
-    const anchor = replayAnchor(input, turn);
+    // A reasoning/call pair is one atomic replay unit. Replaying a cached call without the
+    // matching client output makes every subsequent request invalid after an interrupted tool turn.
+    if (turn.callIds.length > 0 && !turn.callIds.every((id) => currentCallIds.has(id) && currentOutputIds.has(id))) continue;
+    const anchor = replayAnchor(input, turn, anchorsByFingerprint);
     if (anchor === null) continue;
+    candidates.push({ turn, anchor });
+  }
+  const candidateCounts = new Map<string, number>();
+  for (const { turn, anchor } of candidates) {
+    const key = `${turn.requestFingerprint}\0${anchor}`;
+    candidateCounts.set(key, (candidateCounts.get(key) ?? 0) + 1);
+  }
+  for (const { turn, anchor } of candidates) {
+    if (candidateCounts.get(`${turn.requestFingerprint}\0${anchor}`) !== 1) continue;
     const additions = turn.items.filter((item) => {
       if (isClientToolCall(item) && typeof item.call_id === "string") {
         if (existingCallIds.has(item.call_id)) return false;
@@ -191,25 +236,61 @@ function applyReplay(input: JsonObject[], turns: ReplayTurn[]): JsonObject[] {
       existingItems.add(serialized);
       return true;
     });
-    if (additions.length > 0) insertions.set(anchor, [...(insertions.get(anchor) ?? []), ...additions.map((item) => structuredClone(item))]);
+    if (additions.length > 0) {
+      insertions.set(anchor, [...(insertions.get(anchor) ?? []), ...additions.map((item) => structuredClone(item))]);
+      if (additions.some((item) => item.type === "reasoning" && typeof item.encrypted_content === "string")) {
+        const summaryIndices = summaryOnlyReasoningIndices(input, anchor);
+        const suppliedSummary = visibleReasoning(summaryIndices.map((index) => input[index]!));
+        const cachedSummary = visibleReasoning(turn.items);
+        if (suppliedSummary && suppliedSummary === cachedSummary) {
+          for (const index of summaryIndices) removals.add(index);
+        }
+      }
+    }
   }
-  if (insertions.size === 0) return input;
+  if (insertions.size === 0 && removals.size === 0) return input;
   const output: JsonObject[] = [];
   for (let index = 0; index <= input.length; index += 1) {
     output.push(...(insertions.get(index) ?? []));
-    if (index < input.length) output.push(input[index]!);
+    if (index < input.length && !removals.has(index)) output.push(input[index]!);
   }
   return output;
 }
 
-function replayAnchor(input: JsonObject[], turn: ReplayTurn): number | null {
-  for (let index = 0; index < input.length; index += 1) {
-    if (inputFingerprint(historyItems(input.slice(0, index))) !== turn.requestFingerprint) continue;
-    const item = input[index]!;
+function replayAnchor(input: JsonObject[], turn: ReplayTurn, anchorsByFingerprint: ReadonlyMap<string, readonly number[]>): number | null {
+  for (const index of anchorsByFingerprint.get(turn.requestFingerprint) ?? []) {
+    const matchIndex = index + summaryOnlyReasoningIndices(input, index).length;
+    const item = input[matchIndex];
+    if (!item) continue;
     if (isClientToolCall(item) && typeof item.call_id === "string" && turn.callIds.includes(item.call_id)) return index;
     if (turn.assistantFingerprint && item.type === "message" && item.role === "assistant" && messageFingerprint(item) === turn.assistantFingerprint) return index;
   }
   return null;
+}
+
+function summaryOnlyReasoningIndices(input: readonly JsonObject[], start: number): number[] {
+  const indices: number[] = [];
+  for (let index = start; index < input.length; index += 1) {
+    const item = input[index]!;
+    if (item.type !== "reasoning" || typeof item.encrypted_content === "string" || !visibleReasoning([item])) break;
+    indices.push(index);
+  }
+  return indices;
+}
+
+function visibleReasoning(items: readonly JsonObject[]): string {
+  const sections: string[] = [];
+  for (const item of items) {
+    if (item.type !== "reasoning") continue;
+    for (const rawPart of [
+      ...(Array.isArray(item.summary) ? item.summary : []),
+      ...(Array.isArray(item.content) ? item.content : []),
+    ]) {
+      const part = asObject(rawPart);
+      if (typeof part?.text === "string" && part.text) sections.push(part.text);
+    }
+  }
+  return sections.join("\n\n");
 }
 
 function normalizeReplayItems(rawItems: readonly JsonObject[]): JsonObject[] {
@@ -218,7 +299,7 @@ function normalizeReplayItems(rawItems: readonly JsonObject[]): JsonObject[] {
     if (raw.type === "message") continue;
     let item = structuredClone(raw);
     if (item.type === "reasoning") {
-      const sanitized = sanitizeReasoningItem(item);
+      const sanitized = sanitizeReasoningItem(item, { trustedEncryptedContent: true });
       if (!sanitized || typeof sanitized.encrypted_content !== "string") continue;
       item = sanitized;
     }
@@ -229,7 +310,15 @@ function normalizeReplayItems(rawItems: readonly JsonObject[]): JsonObject[] {
 }
 
 function isClientToolCall(item: JsonObject): boolean {
-  return item.type === "function_call" || item.type === "custom_tool_call" || item.type === "tool_search_call";
+  return item.type === "function_call"
+    || item.type === "custom_tool_call"
+    || (item.type === "tool_search_call" && item.execution === "client");
+}
+
+function isClientToolOutput(item: JsonObject): boolean {
+  return item.type === "function_call_output"
+    || item.type === "custom_tool_call_output"
+    || (item.type === "tool_search_output" && item.execution === "client");
 }
 
 function messageFingerprint(item: JsonObject): string | null {
@@ -242,18 +331,32 @@ function messageFingerprint(item: JsonObject): string | null {
   return text ? fingerprint(text) : null;
 }
 
-function inputFingerprint(input: readonly JsonObject[]): string {
-  return fingerprint(JSON.stringify(input));
-}
-
-function historyItems(input: readonly JsonObject[]): JsonObject[] {
+function historyStart(input: readonly JsonObject[]): number {
   let start = 0;
   while (start < input.length) {
     const item = input[start]!;
     if (item.type === "additional_tools" || (item.type === "message" && item.role === "developer")) start += 1;
     else break;
   }
-  return input.slice(start);
+  return start;
+}
+
+export function inputPrefixFingerprints(input: readonly JsonObject[]): string[] {
+  const start = historyStart(input);
+  const output = new Array<string>(input.length + 1);
+  const empty = fingerprint("[]");
+  for (let index = 0; index <= start; index += 1) output[index] = empty;
+
+  const hash = createHash("sha256").update("[");
+  let count = 0;
+  for (let index = start; index < input.length; index += 1) {
+    output[index] = hash.copy().update("]").digest("hex");
+    if (count > 0) hash.update(",");
+    hash.update(JSON.stringify(input[index]));
+    count += 1;
+  }
+  output[input.length] = hash.copy().update("]").digest("hex");
+  return output;
 }
 
 function fingerprint(value: unknown): string {

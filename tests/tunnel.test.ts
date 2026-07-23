@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { cloudflaredArgs, extractQuickTunnelUrl, hasRegisteredTunnelConnection, waitForQuickTunnelBoundary } from "../src/tunnel.ts";
+import { cloudflaredArgs, extractQuickTunnelUrl, hasRegisteredTunnelConnection, namedTunnelArgs, TunnelSupervisor, waitForQuickTunnelBoundary, type RunningTunnel } from "../src/tunnel.ts";
 
 describe("quick tunnel", () => {
   test("ignores ambient Cloudflare configuration", () => {
@@ -8,6 +8,13 @@ describe("quick tunnel", () => {
       "--config", "/dev/null",
       "--edge-ip-version", "4",
       "--no-autoupdate",
+    ]);
+  });
+
+  test("runs a stable tunnel by UUID without ambient ingress configuration", () => {
+    expect(namedTunnelArgs(4321, "11111111-1111-4111-8111-111111111111")).toEqual([
+      "tunnel", "--config", "/dev/null", "--no-autoupdate",
+      "run", "--url", "http://127.0.0.1:4321", "11111111-1111-4111-8111-111111111111",
     ]);
   });
 
@@ -21,6 +28,7 @@ describe("quick tunnel", () => {
     const paths: string[] = [];
     let calls = 0;
     await waitForQuickTunnelBoundary("https://unit.trycloudflare.com", {
+      expectedInstanceNonce: "instance-1",
       timeoutMs: 100,
       retryMs: 1,
       fetchFn: async (input) => {
@@ -28,7 +36,9 @@ describe("quick tunnel", () => {
         if (calls === 1) throw new Error("DNS not ready");
         const path = new URL(String(input)).pathname;
         paths.push(path);
-        return new Response(null, { status: path === "/health" ? 200 : 401 });
+        return path === "/health"
+          ? Response.json({ status: "ok", instance_nonce: "instance-1" })
+          : new Response(null, { status: 401 });
       },
     });
     expect(paths).toEqual(["/health", "/v1/models"]);
@@ -37,6 +47,7 @@ describe("quick tunnel", () => {
   test("can abandon an unpublished hostname without poisoning later retries", async () => {
     let calls = 0;
     await expect(waitForQuickTunnelBoundary("https://missing.trycloudflare.com", {
+      expectedInstanceNonce: "instance-1",
       timeoutMs: 1_000,
       failFastOnDnsError: true,
       fetchFn: async () => {
@@ -46,4 +57,104 @@ describe("quick tunnel", () => {
     })).rejects.toThrow("not published to DNS");
     expect(calls).toBe(1);
   });
+
+  test("rejects a healthy route served by another proxy process", async () => {
+    let modelCalls = 0;
+    await expect(waitForQuickTunnelBoundary("https://stale.trycloudflare.com", {
+      expectedInstanceNonce: "current-instance",
+      timeoutMs: 15,
+      retryMs: 1,
+      fetchFn: async (input) => {
+        if (new URL(String(input)).pathname === "/health") {
+          return Response.json({ status: "ok", instance_nonce: "stale-instance" });
+        }
+        modelCalls += 1;
+        return new Response(null, { status: 401 });
+      },
+    })).rejects.toThrow("different proxy instance");
+    expect(modelCalls).toBe(0);
+  });
+
+  test("restarts a dead tunnel and publishes the replacement URL", async () => {
+    const initial = fakeTunnel();
+    const replacement = fakeTunnel();
+    const unavailable: string[] = [];
+    let resolveReady!: (value: [string, string]) => void;
+    const ready = new Promise<[string, string]>((resolve) => { resolveReady = resolve; });
+    const supervisor = new TunnelSupervisor({ tunnel: initial.tunnel, url: "https://old.trycloudflare.com" }, {
+      restart: async () => ({ tunnel: replacement.tunnel, url: "https://new.trycloudflare.com" }),
+      onUnavailable: (message) => { unavailable.push(message); },
+      onReady: (url, previous) => { resolveReady([url, previous]); },
+      sleep: async () => {},
+    });
+    supervisor.start();
+    initial.exit(1);
+    expect(await ready).toEqual(["https://new.trycloudflare.com", "https://old.trycloudflare.com"]);
+    expect(unavailable[0]).toContain("code 1");
+    await supervisor.stop();
+    expect(replacement.stops).toBe(1);
+  });
+
+  test("keeps the restored tunnel when lifecycle observers fail", async () => {
+    const initial = fakeTunnel();
+    const replacement = fakeTunnel();
+    let resolveReady!: () => void;
+    const ready = new Promise<void>((resolve) => { resolveReady = resolve; });
+    const supervisor = new TunnelSupervisor({ tunnel: initial.tunnel, url: "https://stable.example" }, {
+      restart: async () => ({ tunnel: replacement.tunnel, url: "https://stable.example" }),
+      onUnavailable: () => { throw new Error("heartbeat unavailable"); },
+      onReady: () => { resolveReady(); throw new Error("heartbeat ready"); },
+      sleep: async () => {},
+    });
+    supervisor.start();
+    initial.exit(1);
+    await ready;
+    await supervisor.stop();
+    expect(replacement.stops).toBe(1);
+  });
+
+  test("aborts a pending restart during shutdown", async () => {
+    const initial = fakeTunnel();
+    let restartSignal: AbortSignal | null = null;
+    let enteredRestart!: () => void;
+    const entered = new Promise<void>((resolve) => { enteredRestart = resolve; });
+    const supervisor = new TunnelSupervisor({ tunnel: initial.tunnel, url: "https://stable.example" }, {
+      restart: async (signal) => {
+        restartSignal = signal;
+        enteredRestart();
+        await new Promise<void>((resolve, reject) => {
+          signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        throw new Error("unreachable");
+      },
+      onUnavailable: () => {},
+      onReady: () => {},
+      sleep: async () => {},
+    });
+    supervisor.start();
+    initial.exit(1);
+    await entered;
+    await Promise.race([
+      supervisor.stop(),
+      Bun.sleep(100).then(() => { throw new Error("supervisor stop timed out"); }),
+    ]);
+    expect((restartSignal as AbortSignal | null)?.aborted).toBeTrue();
+  });
 });
+
+function fakeTunnel(): { tunnel: RunningTunnel; exit: (code: number) => void; get stops(): number } {
+  let resolveExit!: (code: number) => void;
+  let stops = 0;
+  const exited = new Promise<number>((resolve) => { resolveExit = resolve; });
+  return {
+    tunnel: {
+      exited,
+      async stop() {
+        stops += 1;
+        resolveExit(0);
+      },
+    },
+    exit: resolveExit,
+    get stops() { return stops; },
+  };
+}

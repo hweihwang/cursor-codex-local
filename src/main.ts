@@ -1,14 +1,15 @@
 #!/usr/bin/env bun
+import { randomUUID } from "node:crypto";
 import { CodexAuth } from "./auth/codex-auth.ts";
 import { copyProxyKey, findCloudflared, printModels, runSetup, setMode } from "./commands.ts";
 import { acquireProcessLock } from "./process-lock.ts";
 import { installationId } from "./installation.ts";
 import { Logger } from "./log.ts";
-import { loadModels } from "./models.ts";
+import { loadModels, modelVariants } from "./models.ts";
 import { RuntimeHeartbeat } from "./runtime.ts";
 import { ProxyKeyStore } from "./security/keychain.ts";
 import { startServer } from "./server.ts";
-import { QuickTunnel, waitForQuickTunnelBoundary } from "./tunnel.ts";
+import { QuickTunnel, TunnelSupervisor, waitForQuickTunnelBoundary, type StartedTunnel } from "./tunnel.ts";
 import { isReasoningEffort, type AppConfig, type ReasoningEffort } from "./types.ts";
 import { CodexUpstream } from "./upstream.ts";
 
@@ -26,7 +27,7 @@ async function main(args: string[]): Promise<void> {
 }
 
 function parseConfig(args: string[]): AppConfig {
-  const valueFlags = new Set(["--port", "--model", "--effort"]);
+  const valueFlags = new Set(["--port", "--model", "--effort", "--tunnel-id", "--tunnel-url"]);
   const booleanFlags = new Set(["--no-tunnel", "--verbose"]);
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
@@ -44,10 +45,20 @@ function parseConfig(args: string[]): AppConfig {
   if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port must be between 0 and 65535");
   const effort = value("--effort") as ReasoningEffort | undefined;
   if (effort && !isReasoningEffort(effort)) throw new Error("invalid --effort");
+  const tunnelId = value("--tunnel-id") ?? process.env.CURSOR_CODEX_LOCAL_TUNNEL_ID ?? null;
+  const tunnelUrlValue = value("--tunnel-url") ?? process.env.CURSOR_CODEX_LOCAL_TUNNEL_URL ?? null;
+  if ((tunnelId === null) !== (tunnelUrlValue === null)) throw new Error("--tunnel-id and --tunnel-url must be provided together");
+  if (args.includes("--no-tunnel") && tunnelId) throw new Error("--no-tunnel cannot be combined with a named tunnel");
+  if (tunnelId && !/^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(tunnelId)) {
+    throw new Error("--tunnel-id must be a Cloudflare tunnel UUID");
+  }
+  const tunnelUrl = tunnelUrlValue ? tunnelOrigin(tunnelUrlValue) : null;
   return {
     host: "127.0.0.1",
     port,
     tunnel: !args.includes("--no-tunnel"),
+    tunnelId,
+    tunnelUrl,
     defaultModel: value("--model") ?? "",
     defaultReasoningEffort: effort ?? null,
     verbose: args.includes("--verbose"),
@@ -60,8 +71,8 @@ async function run(config: AppConfig): Promise<void> {
   const logger = new Logger(config.verbose);
   let server: ReturnType<typeof Bun.serve> | null = null;
   let heartbeat: RuntimeHeartbeat | null = null;
-  let tunnel: QuickTunnel | null = null;
-  let shuttingDown = false;
+  let tunnel: TunnelSupervisor | null = null;
+  let upstream: CodexUpstream | null = null;
   try {
     const [authSnapshot, keyResult, id, models] = await Promise.all([
       new CodexAuth().snapshot(),
@@ -71,59 +82,83 @@ async function run(config: AppConfig): Promise<void> {
     ]);
     void authSnapshot;
     if (!config.defaultModel) config.defaultModel = models[0]?.publicId ?? "ccl-gpt-5.5";
+    const instanceNonce = randomUUID();
     const auth = new CodexAuth();
+    upstream = new CodexUpstream(auth);
     server = startServer({
       config,
       proxyKey: keyResult.key,
       installationId: id,
+      instanceNonce,
       models,
-      upstream: new CodexUpstream(auth),
+      upstream,
       logger,
     });
     const port = server.port;
     if (typeof port !== "number") throw new Error("local proxy did not bind a TCP port");
     heartbeat = new RuntimeHeartbeat(port);
     await heartbeat.start();
-    await verifyLocalBoundary(port, keyResult.key);
+    await verifyLocalBoundary(port, keyResult.key, instanceNonce);
 
     let baseUrl = `http://127.0.0.1:${port}/v1`;
     if (config.tunnel) {
       const cloudflared = await findCloudflared();
       if (!cloudflared) throw new Error("cloudflared was not found; install it with `brew install cloudflared`");
       let tunnelOrigin: string | null = null;
-      for (let attempt = 1; attempt <= QUICK_TUNNEL_ATTEMPTS; attempt += 1) {
-        const started = await QuickTunnel.startWithUrl(port, logger, cloudflared);
-        tunnel = started.tunnel;
+      let initialTunnel: StartedTunnel | null = null;
+      const startTunnel = async (signal?: AbortSignal): Promise<StartedTunnel> => {
+        const started = config.tunnelId && config.tunnelUrl
+          ? await QuickTunnel.startNamed(port, config.tunnelId, config.tunnelUrl, logger, cloudflared, signal)
+          : await QuickTunnel.startWithUrl(port, logger, cloudflared, signal);
         try {
+          // Cloudflare may announce the URL before publishing its DNS record. Avoid an
+          // immediate NXDOMAIN lookup, which some runtimes cache for the whole retry window.
           await waitForQuickTunnelBoundary(started.url, {
-            initialDelayMs: (attempt - 1) * 15_000,
+            expectedInstanceNonce: instanceNonce,
             timeoutMs: 15_000,
-            failFastOnDnsError: true,
+            initialDelayMs: 5_000,
+            signal,
           });
+          return started;
+        } catch (error) {
+          await started.tunnel.stop();
+          throw error;
+        }
+      };
+      for (let attempt = 1; attempt <= QUICK_TUNNEL_ATTEMPTS; attempt += 1) {
+        try {
+          if (!config.tunnelId && attempt > 1) await Bun.sleep((attempt - 1) * 15_000);
+          const started = await startTunnel();
           tunnelOrigin = started.url;
+          initialTunnel = started;
           break;
         } catch (error) {
-          await tunnel.stop();
-          tunnel = null;
           if (attempt === QUICK_TUNNEL_ATTEMPTS) throw error;
-          logger.warn(`quick tunnel was not reachable; retrying (${attempt}/${QUICK_TUNNEL_ATTEMPTS})`);
+          logger.warn(`Cloudflare tunnel was not reachable; retrying (${attempt}/${QUICK_TUNNEL_ATTEMPTS})`);
         }
       }
-      if (!tunnelOrigin || !tunnel) throw new Error("quick tunnel startup failed");
+      if (!tunnelOrigin || !initialTunnel) throw new Error("Cloudflare tunnel startup failed");
       baseUrl = `${tunnelOrigin}/v1`;
-      void tunnel.exited.then((code) => {
-        if (!shuttingDown) {
-          logger.error(`tunnel stopped unexpectedly (code ${code})`);
-          process.kill(process.pid, "SIGTERM");
-        }
+      tunnel = new TunnelSupervisor(initialTunnel, {
+        restart: (signal) => startTunnel(signal),
+        onUnavailable: async (message) => {
+          logger.error(message);
+          await heartbeat?.error(message);
+        },
+        onReady: async (url, previousUrl) => {
+          if (url !== previousUrl) logger.warn(`quick-tunnel URL changed; Cursor must use ${url}/v1`);
+          else logger.warn("Cloudflare tunnel connection restored");
+          await heartbeat?.ready(url);
+        },
       });
     }
     await heartbeat.ready(config.tunnel ? baseUrl.slice(0, -3) : null);
+    tunnel?.start();
     process.stdout.write(
       `Ready.\n` +
       `OpenAI Base URL: ${baseUrl}\n` +
       `API key: stored in macOS Keychain (${keyResult.created ? "created" : "existing"}); copy with \`cursor-codex-local key copy\`\n` +
-      `Models: ${models.map((model) => model.publicId).join(", ")}\n` +
+      `Models: ${modelVariants(models).map((variant) => variant.publicId).join(", ")}\n` +
       `Press Ctrl-C to stop.\n`,
     );
     await waitForSignal();
@@ -131,20 +166,25 @@ async function run(config: AppConfig): Promise<void> {
     if (heartbeat) await heartbeat.error(error instanceof Error ? error.message : String(error)).catch(() => {});
     throw error;
   } finally {
-    shuttingDown = true;
     if (tunnel) await tunnel.stop();
     server?.stop(true);
+    upstream?.close();
     if (heartbeat) await heartbeat.stop();
     await releaseLock();
   }
 }
 
-async function verifyLocalBoundary(port: number, key: string): Promise<void> {
+async function verifyLocalBoundary(port: number, key: string, instanceNonce: string): Promise<void> {
   const health = await fetch(`http://127.0.0.1:${port}/health`);
-  if (!health.ok) throw new Error("local proxy health check failed");
+  const healthBody = await health.json().catch(() => null) as Record<string, unknown> | null;
+  if (!health.ok || healthBody?.status !== "ok" || healthBody.instance_nonce !== instanceNonce) {
+    throw new Error("local proxy health check reached the wrong process");
+  }
   const rejected = await fetch(`http://127.0.0.1:${port}/v1/models`);
+  await rejected.body?.cancel().catch(() => {});
   if (rejected.status !== 401) throw new Error("local proxy accepted an unauthenticated model request");
   const accepted = await fetch(`http://127.0.0.1:${port}/v1/models`, { headers: { authorization: `Bearer ${key}` } });
+  await accepted.body?.cancel().catch(() => {});
   if (!accepted.ok) throw new Error("local proxy rejected its configured key");
 }
 
@@ -157,7 +197,15 @@ function waitForSignal(): Promise<void> {
 }
 
 function printHelp(): void {
-  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --model <alias>\n  --effort <model-supported level>\n  --verbose\n`);
+  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <alias>\n  --effort <model-supported level>\n  --verbose\n`);
+}
+
+function tunnelOrigin(value: string): string {
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+    throw new Error("--tunnel-url must be an HTTPS origin without credentials, path, query, or fragment");
+  }
+  return url.origin;
 }
 
 main(process.argv.slice(2)).catch((error) => {

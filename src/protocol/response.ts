@@ -1,6 +1,6 @@
 import { AppError } from "../errors.ts";
 import type { JsonObject, Usage } from "../types.ts";
-import { IdentifierMap } from "./ids.ts";
+import { IdentifierMap, qualifyToolName } from "./ids.ts";
 
 interface ToolState {
   slot: number;
@@ -33,10 +33,15 @@ export class ChatAccumulator {
   private readonly calls: ToolState[] = [];
   private readonly textDeltaItems = new Set<string>();
   private readonly textParts: string[] = [];
+  private readonly refusalParts: string[] = [];
   private readonly reasoningDeltaItems = new Set<string>();
   private readonly reasoningParts: string[] = [];
+  private lastReasoningKey: string | null = null;
   private readonly outputItemKeys = new Set<string>();
   private readonly outputItems: JsonObject[] = [];
+  private readonly annotations: JsonObject[] = [];
+  private readonly annotationKeys = new Set<string>();
+  private readonly emittedAnnotationKeys = new Set<string>();
   private readonly ids = new IdentifierMap();
 
   constructor(private readonly options: ChatAccumulatorOptions) {
@@ -53,11 +58,15 @@ export class ChatAccumulator {
       case "response.created":
         return this.roleChunks();
       case "response.output_text.delta":
-      case "response.refusal.delta":
         return this.textDelta(event);
+      case "response.refusal.delta":
+        return this.refusalDelta(event);
       case "response.output_text.done":
-      case "response.refusal.done":
         return this.textDone(event);
+      case "response.output_text.annotation.added":
+        return this.annotationAdded(event);
+      case "response.refusal.done":
+        return this.refusalDone(event);
       case "response.reasoning_summary_text.delta":
       case "response.reasoning_text.delta":
         return this.reasoningDelta(event);
@@ -81,14 +90,14 @@ export class ChatAccumulator {
       case "response.failed":
       case "response.cancelled":
       case "error":
-        throw new AppError(extractError(event), 502, "upstream_error");
+        throw responseEventError(event);
       default:
         return [];
     }
   }
 
   assertTerminal(): void {
-    if (!this.terminal) throw new AppError("upstream stream ended before a terminal response event", 502, "upstream_protocol_error");
+    if (!this.terminal) throw new AppError("upstream stream ended before a terminal response event", 502, "upstream_protocol_error", null, null, true);
   }
 
   toCompletion(): JsonObject {
@@ -105,8 +114,10 @@ export class ChatAccumulator {
       role: "assistant",
       content: this.textParts.length ? this.textParts.join("") : null,
     };
+    if (this.refusalParts.length) message.refusal = this.refusalParts.join("");
     if (toolCalls.length) message.tool_calls = toolCalls;
     if (this.reasoningParts.length) message.reasoning_content = this.reasoningParts.join("");
+    if (this.annotations.length) message.annotations = this.annotations.map((annotation) => structuredClone(annotation));
     const responseItems = this.responseItems();
     if (responseItems.length) message.response_items = responseItems;
     const result: JsonObject = {
@@ -141,6 +152,10 @@ export class ChatAccumulator {
     return items;
   }
 
+  usageDetails(): Usage | null {
+    return this.usage ? structuredClone(this.usage) : null;
+  }
+
   private updateMetadata(event: JsonObject): void {
     const response = asObject(event.response);
     const id = stringValue(response?.id) ?? stringValue(event.response_id);
@@ -173,12 +188,36 @@ export class ChatAccumulator {
     return [...this.roleChunks(), this.chunk({ content: text }, null)];
   }
 
+  private refusalDelta(event: JsonObject): JsonObject[] {
+    const delta = stringValue(event.delta);
+    if (!delta) return [];
+    const key = textItemKey(event);
+    this.textDeltaItems.add(key);
+    return this.appendRefusal(delta);
+  }
+
+  private refusalDone(event: JsonObject): JsonObject[] {
+    const key = textItemKey(event);
+    if (this.textDeltaItems.has(key)) return [];
+    const refusal = stringValue(event.refusal) ?? stringValue(event.text);
+    if (!refusal) return [];
+    this.textDeltaItems.add(key);
+    return this.appendRefusal(refusal);
+  }
+
+  private appendRefusal(refusal: string): JsonObject[] {
+    this.textParts.push(refusal);
+    this.refusalParts.push(refusal);
+    return [...this.roleChunks(), this.chunk({ content: refusal, refusal }, null)];
+  }
+
   private reasoningDelta(event: JsonObject): JsonObject[] {
     const delta = stringValue(event.delta);
     if (!delta) return [];
-    this.reasoningDeltaItems.add(reasoningItemKey(event));
-    this.reasoningParts.push(delta);
-    return [...this.roleChunks(), this.chunk({ reasoning_content: delta }, null)];
+    const key = reasoningItemKey(event);
+    this.reasoningDeltaItems.add(key);
+    const text = this.appendReasoning(key, delta);
+    return [...this.roleChunks(), this.chunk({ reasoning_content: text }, null)];
   }
 
   private reasoningDone(event: JsonObject): JsonObject[] {
@@ -187,8 +226,8 @@ export class ChatAccumulator {
     const text = stringValue(event.text);
     if (!text) return [];
     this.reasoningDeltaItems.add(key);
-    this.reasoningParts.push(text);
-    return [...this.roleChunks(), this.chunk({ reasoning_content: text }, null)];
+    const section = this.appendReasoning(key, text);
+    return [...this.roleChunks(), this.chunk({ reasoning_content: section }, null)];
   }
 
   private toolAdded(event: JsonObject): JsonObject[] {
@@ -229,7 +268,7 @@ export class ChatAccumulator {
       return [...chunks, ...this.emitMissingPayload(state, full ?? state.payload)];
     }
     if (item.type === "reasoning") return this.reasoningItemFallback(item, event);
-    if (item.type === "message") return this.messageFallback(item, event);
+    if (item.type === "message") return [...this.messageFallback(item, event), ...this.pendingAnnotationChunks()];
     return [];
   }
 
@@ -250,6 +289,8 @@ export class ChatAccumulator {
     const terminalDelta: JsonObject = {};
     const responseItems = this.responseItems();
     if (responseItems.length) terminalDelta.response_items = responseItems;
+    const pendingAnnotations = this.takePendingAnnotations();
+    if (pendingAnnotations.length) terminalDelta.annotations = pendingAnnotations;
     chunks.push(...this.roleChunks(), this.chunk(terminalDelta, this.finishReason));
     if (this.options.wantsUsage && this.usage) chunks.push(this.usageChunk());
     return chunks;
@@ -260,10 +301,16 @@ export class ChatAccumulator {
     const chunks: JsonObject[] = [];
     for (let index = 0; index < content.length; index += 1) {
       const part = asObject(content[index]);
-      const text = stringValue(part?.text) ?? stringValue(part?.refusal);
+      const refusal = stringValue(part?.refusal);
+      const text = stringValue(part?.text);
       const key = textItemKey({ ...event, item_id: item.id, content_index: index }, item);
-      if (!text || this.textDeltaItems.has(key)) continue;
+      if ((!text && !refusal) || this.textDeltaItems.has(key)) continue;
       this.textDeltaItems.add(key);
+      if (refusal) {
+        chunks.push(...this.appendRefusal(refusal));
+        continue;
+      }
+      if (!text) continue;
       this.textParts.push(text);
       chunks.push(...this.roleChunks(), this.chunk({ content: text }, null));
     }
@@ -280,8 +327,8 @@ export class ChatAccumulator {
       const key = reasoningItemKey({ ...keyedEvent, summary_index: index });
       if (!text || this.reasoningDeltaItems.has(key)) continue;
       this.reasoningDeltaItems.add(key);
-      this.reasoningParts.push(text);
-      chunks.push(...this.roleChunks(), this.chunk({ reasoning_content: text }, null));
+      const section = this.appendReasoning(key, text);
+      chunks.push(...this.roleChunks(), this.chunk({ reasoning_content: section }, null));
     }
     const content = Array.isArray(item.content) ? item.content : [];
     for (let index = 0; index < content.length; index += 1) {
@@ -290,8 +337,8 @@ export class ChatAccumulator {
       const key = reasoningItemKey({ ...keyedEvent, content_index: index, type: "response.reasoning_text.done" });
       if (!text || this.reasoningDeltaItems.has(key)) continue;
       this.reasoningDeltaItems.add(key);
-      this.reasoningParts.push(text);
-      chunks.push(...this.roleChunks(), this.chunk({ reasoning_content: text }, null));
+      const section = this.appendReasoning(key, text);
+      chunks.push(...this.roleChunks(), this.chunk({ reasoning_content: section }, null));
     }
     return chunks;
   }
@@ -303,7 +350,51 @@ export class ChatAccumulator {
     const clone = structuredClone(item);
     if (clone.type === "tool_search_call" && clone.execution === "client" && typeof clone.call_id !== "string" && typeof clone.id === "string") clone.call_id = clone.id;
     if (isClientTool(clone) && typeof clone.call_id === "string") clone.call_id = this.ids.normalize(clone.call_id);
+    if (clone.type === "message") this.rememberMessageAnnotations(clone);
     this.outputItems.push(clone);
+  }
+
+  private annotationAdded(event: JsonObject): JsonObject[] {
+    const annotation = normalizeChatAnnotation(asObject(event.annotation));
+    if (!annotation) return [];
+    const key = JSON.stringify(annotation);
+    if (!this.annotationKeys.has(key)) {
+      this.annotationKeys.add(key);
+      this.annotations.push(annotation);
+    }
+    if (this.emittedAnnotationKeys.has(key)) return [];
+    this.emittedAnnotationKeys.add(key);
+    return [...this.roleChunks(), this.chunk({ annotations: [structuredClone(annotation)] }, null)];
+  }
+
+  private rememberMessageAnnotations(message: JsonObject): void {
+    for (const rawPart of Array.isArray(message.content) ? message.content : []) {
+      const part = asObject(rawPart);
+      for (const rawAnnotation of Array.isArray(part?.annotations) ? part.annotations : []) {
+        const annotation = normalizeChatAnnotation(asObject(rawAnnotation));
+        if (!annotation) continue;
+        const key = JSON.stringify(annotation);
+        if (this.annotationKeys.has(key)) continue;
+        this.annotationKeys.add(key);
+        this.annotations.push(annotation);
+      }
+    }
+  }
+
+  private pendingAnnotationChunks(): JsonObject[] {
+    const annotations = this.takePendingAnnotations();
+    return annotations.length ? [...this.roleChunks(), this.chunk({ annotations }, null)] : [];
+  }
+
+  private takePendingAnnotations(): JsonObject[] {
+    const pending: JsonObject[] = [];
+    for (const annotation of this.annotations) {
+      const key = JSON.stringify(annotation);
+      if (this.emittedAnnotationKeys.has(key)) continue;
+      this.emittedAnnotationKeys.add(key);
+      pending.push(structuredClone(annotation));
+    }
+    return pending;
   }
 
   private ensureTool(event: JsonObject, item?: JsonObject | null): ToolState {
@@ -372,6 +463,14 @@ export class ChatAccumulator {
     return this.options.reverseToolNames?.get(name) ?? name;
   }
 
+  private appendReasoning(key: string, text: string): string {
+    const previousKey = this.reasoningParts.length > 0 ? this.lastReasoningKey : null;
+    const separator = previousKey !== null && previousKey !== key ? "\n\n" : "";
+    this.lastReasoningKey = key;
+    this.reasoningParts.push(`${separator}${text}`);
+    return `${separator}${text}`;
+  }
+
   private chunk(delta: JsonObject, finishReasonValue: string | null): JsonObject {
     return {
       id: this.id,
@@ -433,9 +532,9 @@ function isClientTool(item: JsonObject | null): item is JsonObject & { type: "fu
 }
 
 function finishReason(response: JsonObject | null, fallback: string): string {
-  if (response?.status === "incomplete") return "length";
   const details = asObject(response?.incomplete_details);
   if (details?.reason === "content_filter") return "content_filter";
+  if (response?.status === "incomplete") return "length";
   return fallback;
 }
 
@@ -464,6 +563,31 @@ function usageFromResponse(response: JsonObject | null): Usage | null {
   return result;
 }
 
+function normalizeChatAnnotation(value: JsonObject | null): JsonObject | null {
+  if (value?.type !== "url_citation") return null;
+  const citation = asObject(value.url_citation) ?? value;
+  const urlValue = stringValue(citation.url);
+  const start = integerValue(citation.start_index);
+  const end = integerValue(citation.end_index);
+  if (!urlValue || urlValue.length > 8 * 1024 || start === null || end === null || start < 0 || end < start) return null;
+  try {
+    const url = new URL(urlValue);
+    if ((url.protocol !== "https:" && url.protocol !== "http:") || url.username || url.password) return null;
+  } catch {
+    return null;
+  }
+  const title = stringValue(citation.title);
+  return {
+    type: "url_citation",
+    url_citation: {
+      start_index: start,
+      end_index: end,
+      ...(title ? { title: title.slice(0, 4 * 1024) } : {}),
+      url: urlValue,
+    },
+  };
+}
+
 function outputItemKey(item: JsonObject, event: JsonObject): string {
   const id = stringValue(item.id);
   if (id) return `id:${id}`;
@@ -477,8 +601,7 @@ function toolName(item: JsonObject | null | undefined, event: JsonObject): strin
   if (item?.type === "tool_search_call") return "tool_search";
   const name = stringValue(item?.name) ?? stringValue(event.name) ?? "";
   const namespace = stringValue(item?.namespace);
-  if (!namespace || name.startsWith(namespace)) return name;
-  return namespace.endsWith("__") ? `${namespace}${name}` : `${namespace}__${name}`;
+  return namespace ? qualifyToolName(namespace, name) : name;
 }
 
 function toolPayload(item: JsonObject | null | undefined): string | null {
@@ -496,10 +619,49 @@ function parseJsonOrString(value: string): unknown {
   }
 }
 
-function extractError(event: JsonObject): string {
+function responseEventError(event: JsonObject): AppError {
   const response = asObject(event.response);
   const error = asObject(response?.error) ?? asObject(event.error);
-  return stringValue(error?.message) ?? stringValue(event.message) ?? `upstream ${String(event.type)} event`;
+  const message = stringValue(error?.message) ?? stringValue(event.message) ?? `upstream ${String(event.type)} event`;
+  const code = stringValue(error?.code) ?? stringValue(event.code);
+  const status = integerValue(event.status) ?? integerValue(event.status_code) ?? integerValue(error?.status);
+  const classification = `${code ?? ""} ${stringValue(error?.type) ?? ""} ${message}`.toLowerCase();
+  const retryAfterMs = errorRetryAfterMs(error);
+
+  if (code === "websocket_connection_limit_reached") {
+    return new AppError(message, status ?? 400, "upstream_error", code, retryAfterMs, true);
+  }
+
+  if (/(context[_ -]?(window|length)|maximum context|max_tokens)/.test(classification)) {
+    return new AppError(message, 400, "invalid_request_error", code ?? "context_length_exceeded");
+  }
+  if (/(usage[_ -]?limit|quota|rate[_ -]?limit|too many requests)/.test(classification) || status === 429) {
+    return new AppError(message, 429, "rate_limit_error", code ?? "rate_limit_exceeded", retryAfterMs, true);
+  }
+  if (/(unauthori[sz]ed|authentication|invalid[_ -]?token)/.test(classification) || status === 401 || status === 403) {
+    return new AppError(message, status === 403 ? 403 : 401, "authentication_error", code);
+  }
+  if (/(invalid_prompt|bio_policy|cyber[_ -]?policy|content[_ -]?policy)/.test(classification)) {
+    return new AppError(message, 400, "invalid_request_error", code);
+  }
+  if (/(server[_ -]?overloaded|overloaded|temporarily unavailable)/.test(classification) || (status !== null && status >= 500)) {
+    return new AppError(message, status !== null && status >= 500 ? status : 503, "server_error", code, retryAfterMs, true);
+  }
+  if (status !== null && status >= 400 && status < 500 && status !== 408 && status !== 409 && status !== 425) {
+    return new AppError(message, status, "invalid_request_error", code, retryAfterMs, false);
+  }
+  const retryable = event.type === "response.failed" || event.type === "response.cancelled" || (status !== null && (status === 408 || status === 409 || status === 425));
+  return new AppError(message, status !== null && status >= 400 && status <= 599 ? status : 502, "upstream_error", code, retryAfterMs, retryable);
+}
+
+function errorRetryAfterMs(error: JsonObject | null): number | null {
+  const milliseconds = numberValue(error?.retry_after_ms);
+  if (milliseconds !== null && milliseconds >= 0) return Math.min(milliseconds, 60_000);
+  const seconds = numberValue(error?.retry_after);
+  if (seconds !== null && seconds >= 0) return Math.min(seconds * 1_000, 60_000);
+  const resetsAt = numberValue(error?.resets_at);
+  if (resetsAt !== null) return Math.min(Math.max(0, resetsAt * 1_000 - Date.now()), 60_000);
+  return null;
 }
 
 function asObject(value: unknown): JsonObject | null {
@@ -512,4 +674,8 @@ function stringValue(value: unknown): string | null {
 
 function numberValue(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function integerValue(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) ? value : null;
 }

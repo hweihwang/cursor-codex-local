@@ -11,6 +11,7 @@
   },
   "scripts": {
     "test": "bun test",
+    "test:keychain": "CCL_KEYCHAIN_INTEGRATION=1 bun test tests/security-keychain.integration.test.ts",
     "test:live": "bun run scripts/live-e2e.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun run scripts/build.ts",
