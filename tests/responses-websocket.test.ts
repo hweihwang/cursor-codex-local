@@ -272,6 +272,58 @@ describe("Responses websocket transport", () => {
     expect(sockets).toHaveLength(1);
   });
 
+  test("caps established and connecting sessions atomically across distinct keys", async () => {
+    const sockets: FakeSocket[] = [];
+    const factory: WebSocketFactory = (_url, options) => {
+      expect(options.perMessageDeflate).toBeFalse();
+      const socket = new FakeSocket((current) => {
+        current.emit({ type: "response.completed", response: { id: "resp", status: "completed" } });
+      });
+      sockets.push(socket);
+      return socket;
+    };
+    const pool = new ResponsesWebSocketPool("wss://example.test/responses", factory);
+    const starts = Array.from({ length: 65 }, (_, index) => pool.start({
+      key: `conversation-${index}`,
+      body: { model: "gpt-test", input: [], stream: true },
+      headers: { authorization: "Bearer token" },
+      authKey: "account\0token",
+      turnState: null,
+      sendResponsesLiteHeader: false,
+      signal: undefined,
+      onTurnState: undefined,
+    }));
+    const responses = await Promise.all(starts);
+    expect(sockets).toHaveLength(64);
+    expect(responses.filter((response) => response === null)).toHaveLength(1);
+    await Promise.all(responses.flatMap((response) => response ? [response.text()] : []));
+    pool.close();
+  });
+
+  test("rejects an oversized websocket frame before parsing JSON", async () => {
+    const factory: WebSocketFactory = () => new FakeSocket((socket) => {
+      socket.dispatchEvent(new MessageEvent("message", { data: "x".repeat(1024 * 1024 + 1) }));
+    });
+    const pool = new ResponsesWebSocketPool("wss://example.test/responses", factory);
+    const response = await pool.start({
+      key: "conversation",
+      body: { model: "gpt-test", input: [], stream: true },
+      headers: { authorization: "Bearer token" },
+      authKey: "account\0token",
+      turnState: null,
+      sendResponsesLiteHeader: false,
+      signal: undefined,
+      onTurnState: undefined,
+    });
+    try {
+      await response!.text();
+      throw new Error("expected oversized frame failure");
+    } catch (error) {
+      expect((error as any).code).toBe("upstream_frame_too_large");
+    }
+    pool.close();
+  });
+
   test("closes retained and connecting sockets during shutdown", async () => {
     const sockets: FakeSocket[] = [];
     let open = true;

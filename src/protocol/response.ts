@@ -11,7 +11,7 @@ interface ToolState {
   name: string;
   type: "function_call" | "custom_tool_call" | "tool_search_call";
   payload: string;
-  emittedLength: number;
+  emittedPayload: string;
   announced: boolean;
 }
 
@@ -39,7 +39,7 @@ export class ChatAccumulator {
   private readonly reasoningDeltaItems = new Set<string>();
   private readonly reasoningParts: string[] = [];
   private lastReasoningKey: string | null = null;
-  private readonly outputItemKeys = new Set<string>();
+  private readonly outputItemIndexes = new Map<string, number>();
   private readonly outputItems: JsonObject[] = [];
   private readonly annotations: JsonObject[] = [];
   private readonly annotationKeys = new Set<string>();
@@ -258,15 +258,14 @@ export class ChatAccumulator {
     state.payload += delta;
     if (this.shouldBufferToolPayload(state)) return [];
     if (!state.announced) return [];
-    state.emittedLength += delta.length;
+    state.emittedPayload += delta;
     return [this.chunk({ tool_calls: [{ index: state.slot, function: { arguments: delta } }] }, null)];
   }
 
   private toolPayloadDone(event: JsonObject): JsonObject[] {
     const state = this.ensureTool(event);
-    const full = stringValue(event.arguments) ?? stringValue(event.input) ?? "";
-    if (full && state.payload.length === 0) state.payload = full;
-    this.finalizeToolPayload(state, full || state.payload);
+    const full = eventToolPayload(event);
+    this.finalizeToolPayload(state, full ?? state.payload);
     const chunks = this.maybeAnnounce(state);
     return [...chunks, ...this.emitMissingPayload(state, state.payload)];
   }
@@ -279,7 +278,6 @@ export class ChatAccumulator {
       const state = this.ensureTool(event, item);
       if (!state.callId) state.callId = this.ids.normalize(stringValue(item.id) ?? `call_${state.slot}`);
       const full = toolPayload(item);
-      if (full && state.payload.length === 0) state.payload = full;
       this.finalizeToolPayload(state, full ?? state.payload);
       const chunks = this.maybeAnnounce(state);
       return [...chunks, ...this.emitMissingPayload(state, state.payload)];
@@ -362,8 +360,6 @@ export class ChatAccumulator {
 
   private rememberOutputItem(item: JsonObject, event: JsonObject): void {
     const key = outputItemKey(item, event);
-    if (this.outputItemKeys.has(key)) return;
-    this.outputItemKeys.add(key);
     const clone = structuredClone(item);
     if (clone.type === "tool_search_call" && clone.execution === "client" && typeof clone.call_id !== "string" && typeof clone.id === "string") clone.call_id = clone.id;
     if (isClientTool(clone) && typeof clone.call_id === "string") clone.call_id = this.ids.normalize(clone.call_id);
@@ -372,6 +368,12 @@ export class ChatAccumulator {
       if (payload !== null) clone.arguments = repairCursorToolPayload(this.restoreName(clone.name), payload);
     }
     if (clone.type === "message") this.rememberMessageAnnotations(clone);
+    const existingIndex = this.outputItemIndexes.get(key);
+    if (existingIndex !== undefined) {
+      if (isClientTool(clone)) this.outputItems[existingIndex] = clone;
+      return;
+    }
+    this.outputItemIndexes.set(key, this.outputItems.length);
     this.outputItems.push(clone);
   }
 
@@ -434,7 +436,7 @@ export class ChatAccumulator {
         type: item?.type === "custom_tool_call" || event.type === "response.custom_tool_call_input.delta" || event.type === "response.custom_tool_call_input.done"
           ? "custom_tool_call" : item?.type === "tool_search_call" ? "tool_search_call" : "function_call",
         payload: "",
-        emittedLength: 0,
+        emittedPayload: "",
         announced: false,
       };
       this.calls.push(state);
@@ -471,12 +473,10 @@ export class ChatAccumulator {
   }
 
   private emitMissingPayload(state: ToolState, full: string): JsonObject[] {
-    if (!state.announced || !full || state.emittedLength >= full.length) return [];
-    const missing = full.startsWith(state.payload.slice(0, state.emittedLength))
-      ? full.slice(state.emittedLength)
-      : state.emittedLength === 0 ? full : "";
+    if (!state.announced || !full || state.emittedPayload.length >= full.length) return [];
+    const missing = full.startsWith(state.emittedPayload) ? full.slice(state.emittedPayload.length) : "";
     if (!missing) return [];
-    state.emittedLength += missing.length;
+    state.emittedPayload += missing;
     return [this.chunk({ tool_calls: [{ index: state.slot, function: { arguments: missing } }] }, null)];
   }
 
@@ -489,8 +489,9 @@ export class ChatAccumulator {
   }
 
   private finalizeToolPayload(state: ToolState, full: string): void {
-    if (!this.shouldBufferToolPayload(state)) return;
-    state.payload = repairCursorToolPayload(this.restoreName(state.name), full);
+    state.payload = this.shouldBufferToolPayload(state)
+      ? repairCursorToolPayload(this.restoreName(state.name), full)
+      : full;
   }
 
   private appendReasoning(key: string, text: string): string {
@@ -637,6 +638,12 @@ function toolName(item: JsonObject | null | undefined, event: JsonObject): strin
 function toolPayload(item: JsonObject | null | undefined): string | null {
   if (!item) return null;
   const value = item.type === "custom_tool_call" ? item.input : item.arguments;
+  if (typeof value === "string") return value;
+  return value === undefined ? null : JSON.stringify(value);
+}
+
+function eventToolPayload(event: JsonObject): string | null {
+  const value = event.arguments ?? event.input;
   if (typeof value === "string") return value;
   return value === undefined ? null : JSON.stringify(value);
 }

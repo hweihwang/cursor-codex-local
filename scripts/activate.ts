@@ -1,7 +1,20 @@
 import { chmod, cp, mkdir, readFile, rm } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
-import { parseBuildManifest } from "../src/build-id.ts";
+import { parseBuildManifest, type BuildManifest } from "../src/build-id.ts";
+import {
+  APP_DIR,
+  CURSOR_HELPER_EXTENSION_ID,
+  HELPER_STATE_PATH,
+  LAUNCH_AGENT_LABEL,
+  LAUNCH_AGENT_PATH,
+  LIFECYCLE_LOCK_PATH,
+  RUNTIME_PATH,
+} from "../src/constants.ts";
+import { removeInstalledCliSymlink, runSetup, uninstallCursorHelper } from "../src/commands.ts";
+import { MAX_MODEL_PUBLIC_ID } from "../src/models.ts";
+import { acquireProcessLock } from "../src/process-lock.ts";
+import { ProxyKeyStore } from "../src/security/keychain.ts";
 import {
   commitInstallation,
   installLaunchAgent,
@@ -9,43 +22,71 @@ import {
   persistentRunArgumentsFromProgramArguments,
   rollbackInstallation,
   type LaunchAgentTransaction,
+  verifyArtifactDigests,
+  vsixBuildId,
 } from "./activation.ts";
 import { computeBuildId } from "./build-identity.ts";
+import { buildArtifacts } from "./build.ts";
 
 const root = join(import.meta.dir, "..");
 const dist = join(root, "dist");
 const binary = join(dist, "cursor-codex-local");
 const vsix = join(dist, "cursor-codex-local-helper.vsix");
-const appDir = join(homedir(), ".cursor-codex-local");
+const appDir = APP_DIR;
 const installDir = join(appDir, "current");
-const runtimePath = join(appDir, "runtime.json");
-const helperStatePath = join(appDir, "helper-windows.json");
+const runtimePath = RUNTIME_PATH;
+const helperStatePath = HELPER_STATE_PATH;
 const extensionsIndexPath = join(homedir(), ".cursor", "extensions", "extensions.json");
-const launchAgentPath = join(homedir(), "Library", "LaunchAgents", "local.cursor-codex-local.session.plist");
-const launchLabel = "local.cursor-codex-local.session";
-const extensionId = "cursor-codex-local.cursor-codex-local-helper";
+const launchAgentPath = LAUNCH_AGENT_PATH;
+const launchLabel = LAUNCH_AGENT_LABEL;
+const extensionId = CURSOR_HELPER_EXTENSION_ID;
 const staleMs = 8_000;
 
 export async function activate(args = process.argv.slice(2)): Promise<void> {
   if (process.platform !== "darwin") throw new Error("activation currently supports macOS only");
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error("activation requires a per-user launchd domain");
+  const release = await acquireProcessLock(LIFECYCLE_LOCK_PATH);
+  try {
+    await activateLocked(args, uid);
+  } finally {
+    await release();
+  }
+}
+
+async function activateLocked(args: string[], uid: number): Promise<void> {
+  const existingArgs = await existingPersistentRunArguments(launchAgentPath);
   const persistentArgs = args.length > 0
     ? persistentRunArguments(args)
-    : await existingPersistentRunArguments(launchAgentPath);
-  await run([process.execPath, "run", join(root, "scripts", "build.ts")], { cwd: root });
-  const manifest = parseBuildManifest(await readJson(join(dist, "build.json")));
-  if (!manifest) throw new Error("build manifest is missing or invalid");
+    : existingArgs;
+  await buildArtifacts(root, { lock: false });
+  const parsedManifest = parseBuildManifest(await readJson(join(dist, "build.json")));
+  if (!parsedManifest || parsedManifest.schemaVersion !== 2) throw new Error("build manifest is missing required integrity metadata");
+  const manifest: BuildManifest = parsedManifest;
+  if (manifest.target.platform !== process.platform || manifest.target.arch !== process.arch) {
+    throw new Error(`build targets ${manifest.target.platform}/${manifest.target.arch}, not ${process.platform}/${process.arch}`);
+  }
+  await verifyArtifactDigests(manifest, dist);
+  if (await vsixBuildId(vsix) !== manifest.buildId) throw new Error("helper VSIX build identity does not match build.json");
   if (await computeBuildId(root) !== manifest.buildId) throw new Error("source changed after build; rerun activation");
 
+  const extensionBuildBefore = await installedExtensionBuildId();
   const helpersBeforeInstall = liveHelpers(await readJson(helperStatePath)).length;
-  const stagedInstall = await stageInstallation(manifest.buildId);
+  const stagedInstall = await stageInstallation(manifest);
   let previousInstall: string | null = null;
   let installationCommitted = false;
   let launchAgent: LaunchAgentTransaction | null = null;
   try {
     previousInstall = await commitInstallation(stagedInstall, installDir);
     installationCommitted = true;
+    await runSetup({
+      tunnel: !persistentArgs.includes("--no-tunnel"),
+      vsixPath: join(installDir, "cursor-codex-local-helper.vsix"),
+      cliPath: join(installDir, "cursor-codex-local"),
+    });
+    if (await installedExtensionBuildId() !== manifest.buildId) {
+      throw new Error("Cursor installed a helper build that does not match the new proxy");
+    }
     launchAgent = await installLaunchAgent(join(installDir, "cursor-codex-local"), persistentArgs, {
       appDir,
       launchAgentPath,
@@ -54,15 +95,8 @@ export async function activate(args = process.argv.slice(2)): Promise<void> {
       run: (command) => run(command),
       runResult,
     });
-    await run([join(installDir, "cursor-codex-local"), "setup"], { cwd: installDir });
-    if (await installedExtensionBuildId() !== manifest.buildId) {
-      throw new Error("Cursor installed a helper build that does not match the new proxy");
-    }
     const runtime = await waitForRuntime(manifest.buildId, 150_000);
-    const health = await fetch(`http://127.0.0.1:${runtime.port}/health`).then((response) => response.json()) as Record<string, unknown>;
-    if (health.status !== "ok" || health.build_id !== manifest.buildId) {
-      throw new Error("the local health route does not match the activated build");
-    }
+    await verifyActivatedBoundary(runtime.port, manifest.buildId);
 
     const activeHelpers = await waitForLiveHelpers(manifest.buildId, 20_000, helpersBeforeInstall > 0);
     if (await computeBuildId(root) !== manifest.buildId) throw new Error("source changed during activation; rerun activation");
@@ -77,7 +111,16 @@ export async function activate(args = process.argv.slice(2)): Promise<void> {
     const restore = async (): Promise<void> => {
       if (installationCommitted) await rollbackInstallation(previousInstall, installDir);
       else await rm(stagedInstall, { recursive: true, force: true });
-      if (previousInstall) await run([join(installDir, "cursor-codex-local"), "setup"], { cwd: installDir });
+      if (previousInstall) {
+        await runSetup({
+          tunnel: !existingArgs.includes("--no-tunnel"),
+          vsixPath: join(installDir, "cursor-codex-local-helper.vsix"),
+          cliPath: join(installDir, "cursor-codex-local"),
+        });
+      } else {
+        if (extensionBuildBefore === null) await uninstallCursorHelper();
+        await removeInstalledCliSymlink();
+      }
     };
     try {
       if (launchAgent) await launchAgent.rollback(restore);
@@ -89,7 +132,7 @@ export async function activate(args = process.argv.slice(2)): Promise<void> {
   }
 }
 
-async function stageInstallation(buildId: string): Promise<string> {
+async function stageInstallation(manifest: BuildManifest): Promise<string> {
   await mkdir(appDir, { recursive: true, mode: 0o700 });
   await chmod(appDir, 0o700);
   const staged = join(appDir, `.next-${process.pid}-${crypto.randomUUID()}`);
@@ -99,12 +142,38 @@ async function stageInstallation(buildId: string): Promise<string> {
     await chmod(join(staged, "cursor-codex-local"), 0o700);
     await cp(vsix, join(staged, "cursor-codex-local-helper.vsix"));
     await cp(join(dist, "build.json"), join(staged, "build.json"));
+    await cp(join(dist, "LICENSE"), join(staged, "LICENSE"));
+    await cp(join(dist, "THIRD_PARTY_NOTICES.md"), join(staged, "THIRD_PARTY_NOTICES.md"));
     const stagedManifest = parseBuildManifest(await readJson(join(staged, "build.json")));
-    if (stagedManifest?.buildId !== buildId) throw new Error("staged installation identity mismatch");
+    if (stagedManifest?.schemaVersion !== 2 || stagedManifest.buildId !== manifest.buildId) {
+      throw new Error("staged installation identity mismatch");
+    }
+    await verifyArtifactDigests(stagedManifest, staged);
     return staged;
   } catch (error) {
     await rm(staged, { recursive: true, force: true });
     throw error;
+  }
+}
+
+async function verifyActivatedBoundary(port: number, buildId: string): Promise<void> {
+  const healthResponse = await fetch(`http://127.0.0.1:${port}/health`, { signal: AbortSignal.timeout(5_000) });
+  const health = await healthResponse.json().catch(() => null) as Record<string, unknown> | null;
+  if (!healthResponse.ok || health?.status !== "ok" || health.build_id !== buildId) {
+    throw new Error("the local health route does not match the activated build");
+  }
+  const key = await new ProxyKeyStore().get();
+  if (!key) throw new Error("the current proxy key is missing from macOS Keychain");
+  const modelsResponse = await fetch(`http://127.0.0.1:${port}/v1/models`, {
+    headers: { authorization: `Bearer ${key}` },
+    signal: AbortSignal.timeout(5_000),
+  });
+  const body = await modelsResponse.json().catch(() => null) as { data?: unknown } | null;
+  const hasRequiredModel = Array.isArray(body?.data) && body.data.some((model) => {
+    return !!model && typeof model === "object" && (model as { id?: unknown }).id === MAX_MODEL_PUBLIC_ID;
+  });
+  if (!modelsResponse.ok || !hasRequiredModel) {
+    throw new Error(`authenticated /v1/models did not publish ${MAX_MODEL_PUBLIC_ID} with the current Keychain key`);
   }
 }
 

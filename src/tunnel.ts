@@ -123,12 +123,22 @@ export class TunnelSupervisor {
           }
           const previousUrl = observed.url;
           this.current = restarted;
-          try {
-            await abortable(Promise.resolve().then(() => this.options.onReady(restarted.url, previousUrl)), signal);
-          } catch (error) {
-            if (signal.aborted) return;
-            await this.reportUnavailable(`Cloudflare tunnel restored, but readiness publication failed: ${error instanceof Error ? error.message : String(error)}`);
+          let publicationDelay = 250;
+          while (!this.stopped) {
+            try {
+              await abortable(Promise.resolve().then(() => this.options.onReady(restarted.url, previousUrl)), signal);
+              break;
+            } catch (error) {
+              if (signal.aborted) return;
+              await this.reportUnavailable(`Cloudflare tunnel restored, but readiness publication failed: ${error instanceof Error ? error.message : String(error)}`);
+              const sleep = this.options.sleep
+                ? this.options.sleep(publicationDelay, signal)
+                : Bun.sleep(publicationDelay);
+              await abortable(sleep, signal);
+              publicationDelay = Math.min(publicationDelay * 2, 4_000);
+            }
           }
+          if (this.stopped) return;
           break;
         } catch (error) {
           if (signal.aborted) return;

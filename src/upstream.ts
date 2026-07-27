@@ -1,9 +1,14 @@
 import { arch, platform, release } from "node:os";
 import { APP_NAME, APP_VERSION, CODEX_RESPONSES_URL, UPSTREAM_HEADERS_TIMEOUT_MS } from "./constants.ts";
-import { AppError } from "./errors.ts";
+import { AppError, retryAfterMs } from "./errors.ts";
 import { isInvalidReasoningFailure, stripInvalidReasoning } from "./protocol/reasoning.ts";
 import { currentRateLimitSnapshot, parseRateLimitHeaders, withRateLimitContext } from "./rate-limits.ts";
-import { ResponsesWebSocketPool, type WebSocketFactory } from "./responses-websocket.ts";
+import {
+  MAX_UPSTREAM_FRAME_BYTES,
+  MAX_UPSTREAM_RESPONSE_BYTES,
+  ResponsesWebSocketPool,
+  type WebSocketFactory,
+} from "./responses-websocket.ts";
 import type { CodexAuth } from "./auth/codex-auth.ts";
 import type { HttpFallbackReason, JsonObject, RateLimitSnapshot, WebSocketContinuation } from "./types.ts";
 
@@ -38,6 +43,7 @@ export interface UpstreamTransport {
 
 type FetchFn = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 type SleepFn = (milliseconds: number, signal?: AbortSignal) => Promise<void>;
+const MAX_UPSTREAM_ERROR_BYTES = 64 * 1024;
 
 export interface CodexUpstreamOptions {
   fetchFn?: FetchFn;
@@ -174,7 +180,7 @@ export class CodexUpstream implements UpstreamTransport {
         httpFallbackReason: transport === "http" ? httpFallbackReason : null,
       });
     }
-    return response;
+    return boundedUpstreamResponse(response);
   }
 
   private async startWebSocket(
@@ -318,7 +324,7 @@ function promptCacheMode(body: JsonObject): UpstreamDiagnostics["cacheMode"] {
 }
 
 async function safeErrorDetail(response: Response): Promise<string> {
-  const text = (await response.text().catch(() => "")).slice(0, 64 * 1024).trim();
+  const text = (await readResponseTextLimited(response, MAX_UPSTREAM_ERROR_BYTES)).trim();
   if (!text) return `Codex returned HTTP ${response.status}`;
   try {
     const json = JSON.parse(text) as JsonObject;
@@ -328,6 +334,117 @@ async function safeErrorDetail(response: Response): Promise<string> {
   } catch {
     return `Codex returned HTTP ${response.status}`;
   }
+}
+
+function boundedUpstreamResponse(response: Response): Response {
+  if (!response.body) return response;
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > MAX_UPSTREAM_RESPONSE_BYTES) {
+    void response.body.cancel("upstream response too large").catch(() => {});
+    throw upstreamSizeError("response", MAX_UPSTREAM_RESPONSE_BYTES, "upstream_response_too_large");
+  }
+  return new Response(boundedSseBody(response.body), {
+    status: response.status,
+    statusText: response.statusText,
+    headers: response.headers,
+  });
+}
+
+function boundedSseBody(source: ReadableStream<Uint8Array>): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let totalBytes = 0;
+  let frameBytes = 0;
+  let previous1 = -1;
+  let previous2 = -1;
+  let previous3 = -1;
+  let released = false;
+  const releaseReader = () => {
+    if (released) return;
+    released = true;
+    reader.releaseLock();
+  };
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { value, done } = await reader.read();
+        if (done) {
+          releaseReader();
+          controller.close();
+          return;
+        }
+        totalBytes += value.byteLength;
+        if (totalBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
+          throw upstreamSizeError("response", MAX_UPSTREAM_RESPONSE_BYTES, "upstream_response_too_large");
+        }
+        for (const byte of value) {
+          frameBytes += 1;
+          const delimiter = byte === 10 && previous1 === 10
+            || byte === 10 && previous1 === 13 && previous2 === 10 && previous3 === 13;
+          if (delimiter) frameBytes = 0;
+          else if (frameBytes > MAX_UPSTREAM_FRAME_BYTES) {
+            throw upstreamSizeError("SSE frame", MAX_UPSTREAM_FRAME_BYTES, "upstream_frame_too_large");
+          }
+          previous3 = previous2;
+          previous2 = previous1;
+          previous1 = byte;
+        }
+        controller.enqueue(value);
+      } catch (error) {
+        await reader.cancel(error).catch(() => {});
+        releaseReader();
+        controller.error(error);
+      }
+    },
+    async cancel(reason) {
+      try {
+        await reader.cancel(reason);
+      } finally {
+        releaseReader();
+      }
+    },
+  });
+}
+
+async function readResponseTextLimited(response: Response, limit: number): Promise<string> {
+  if (!response.body) return "";
+  const contentLength = Number(response.headers.get("content-length"));
+  if (Number.isFinite(contentLength) && contentLength > limit) {
+    await response.body.cancel("upstream error response too large").catch(() => {});
+    throw upstreamSizeError("error response", limit, "upstream_error_response_too_large");
+  }
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let length = 0;
+  try {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      length += value.byteLength;
+      if (length > limit) {
+        await reader.cancel("upstream error response too large").catch(() => {});
+        throw upstreamSizeError("error response", limit, "upstream_error_response_too_large");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const bytes = new Uint8Array(length);
+  let offset = 0;
+  for (const chunk of chunks) {
+    bytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(bytes);
+}
+
+function upstreamSizeError(kind: string, limit: number, code: string): AppError {
+  return new AppError(
+    `Codex upstream ${kind} exceeded ${limit} bytes`,
+    502,
+    "upstream_protocol_error",
+    code,
+  );
 }
 
 function upstreamError(status: number, detail: string, requestId: string | null, retryAfter: number | null): AppError {
@@ -345,18 +462,6 @@ function isRetryableStatus(status: number): boolean {
 function isRetryableDispatchError(error: unknown): boolean {
   if (error instanceof AppError) return error.retryable || error.status >= 500;
   return !(error instanceof DOMException && error.name === "AbortError");
-}
-
-function retryAfterMs(headers: Headers): number | null {
-  const millisecondsValue = headers.get("retry-after-ms");
-  const milliseconds = millisecondsValue === null ? Number.NaN : Number(millisecondsValue);
-  if (Number.isFinite(milliseconds) && milliseconds >= 0) return Math.min(milliseconds, 60_000);
-  const value = headers.get("retry-after");
-  if (!value) return null;
-  const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1_000, 60_000);
-  const date = Date.parse(value);
-  return Number.isFinite(date) ? Math.min(Math.max(0, date - Date.now()), 60_000) : null;
 }
 
 function backoffMs(attempt: number): number {

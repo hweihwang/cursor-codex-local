@@ -3,8 +3,17 @@
   "displayName": "Cursor Codex Local Helper",
   "description": "Keeps Cursor custom OpenAI API mode enabled while cursor-codex-local is healthy.",
   "version": "0.1.1",
+  "private": true,
   "publisher": "cursor-codex-local",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/hweihwang/cursor-codex-local.git"
+  },
+  "homepage": "https://github.com/hweihwang/cursor-codex-local#readme",
+  "bugs": {
+    "url": "https://github.com/hweihwang/cursor-codex-local/issues"
+  },
   "os": ["darwin"],
   "engines": {
     "vscode": "^1.90.0"

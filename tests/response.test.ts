@@ -56,6 +56,41 @@ describe("Responses to Chat stream mapping", () => {
     expect((deltas(chunks)[1]?.tool_calls as any)[0].id).toBe("late_call");
   });
 
+  test("uses a full done tool payload after partial deltas and emits its missing suffix", () => {
+    const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
+    mapper.consume({
+      type: "response.output_item.added",
+      output_index: 0,
+      item: { type: "function_call", id: "item_1", call_id: "call_1", name: "read_file" },
+    });
+    const partial = mapper.consume({
+      type: "response.function_call_arguments.delta",
+      output_index: 0,
+      item_id: "item_1",
+      delta: '{"path":',
+    });
+    expect(deltas(partial).at(-1)).toEqual({
+      tool_calls: [{ index: 0, function: { arguments: '{"path":' } }],
+    });
+    const done = mapper.consume({
+      type: "response.function_call_arguments.done",
+      output_index: 0,
+      item_id: "item_1",
+      arguments: '{"path":"a"}',
+    });
+    expect(deltas(done).at(-1)).toEqual({
+      tool_calls: [{ index: 0, function: { arguments: '"a"}' } }],
+    });
+    mapper.consume({
+      type: "response.completed",
+      response: {
+        status: "completed",
+        output: [{ type: "function_call", id: "item_1", call_id: "call_1", name: "read_file", arguments: '{"path":"a"}' }],
+      },
+    });
+    expect((mapper.toCompletion().choices as any)[0].message.tool_calls[0].function.arguments).toBe('{"path":"a"}');
+  });
+
   test("buffers and removes invalid optional Cursor terminal notifications", () => {
     const mapper = new ChatAccumulator({ publicModel: "ccl-gpt-5.5" });
     const added = mapper.consume({

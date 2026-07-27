@@ -1,12 +1,32 @@
 #!/usr/bin/env bun
 import { randomUUID } from "node:crypto";
+import { lstat, truncate } from "node:fs/promises";
+import { basename } from "node:path";
 import { CodexAuth } from "./auth/codex-auth.ts";
 import { BUILD_ID } from "./build-id.ts";
-import { copyProxyKey, findCloudflared, printModels, runSetup, setMode } from "./commands.ts";
-import { APP_VERSION } from "./constants.ts";
+import { CLINEPASS_MODELS, ClinePassClient, ClinePassPool, discoverClinePassKeys } from "./clinepass.ts";
+import {
+  copyProxyKey,
+  findCloudflared,
+  printModels,
+  revokeProxyKey,
+  rotateProxyKey,
+  runSetup,
+  runUninstall,
+  setMode,
+} from "./commands.ts";
+import {
+  APP_NAME,
+  APP_VERSION,
+  CLINEPASS_KEYCHAIN_SERVICE,
+  LIFECYCLE_LOCK_PATH,
+  MAX_PROXY_LOG_BYTES,
+  PROXY_LOG_CHECK_INTERVAL_MS,
+  PROXY_LOG_PATH,
+} from "./constants.ts";
 import { CursorApiModeFallback } from "./cursor-api-mode.ts";
 import { acquireProcessLock } from "./process-lock.ts";
-import { installationId } from "./installation.ts";
+import { existingInstallationId, installationId } from "./installation.ts";
 import { Logger } from "./log.ts";
 import {
   loadModels,
@@ -22,23 +42,51 @@ import { connectTunnelWithRetry, QuickTunnel, TunnelSupervisor, waitForQuickTunn
 import { isReasoningEffort, type AppConfig, type ReasoningEffort } from "./types.ts";
 import { CodexUpstream } from "./upstream.ts";
 
-async function main(args: string[]): Promise<void> {
+export async function main(args: string[]): Promise<void> {
   const command = args[0];
-  if (command === "setup") return runSetup();
-  if (command === "key" && args[1] === "copy") return copyProxyKey();
-  if (command === "models") return printModels();
-  if (command === "mode" && (args[1] === "local" || args[1] === "builtins")) return setMode(args[1]);
+  if (command === "setup") {
+    if (args.length > 2 || (args.length === 2 && args[1] !== "--no-tunnel")) throw new Error("usage: cursor-codex-local setup [--no-tunnel]");
+    return withLifecycleLock(() => runSetup({ tunnel: args[1] !== "--no-tunnel" }).then(() => {}));
+  }
+  if (command === "key") {
+    if (args.length !== 2 || !["copy", "rotate", "revoke"].includes(args[1]!)) {
+      throw new Error("usage: cursor-codex-local key copy|rotate|revoke");
+    }
+    if (args[1] === "copy") return copyProxyKey();
+    if (args[1] === "rotate") return withLifecycleLock(rotateProxyKey);
+    return withLifecycleLock(revokeProxyKey);
+  }
+  if (command === "models") {
+    if (args.length !== 1) throw new Error("models accepts no arguments");
+    return printModels();
+  }
+  if (command === "mode") {
+    if (args.length !== 2 || (args[1] !== "local" && args[1] !== "builtins")) {
+      throw new Error("usage: cursor-codex-local mode local|builtins");
+    }
+    return withLifecycleLock(() => setMode(args[1] as "local" | "builtins"));
+  }
+  if (command === "uninstall") {
+    if (args.length !== 1) throw new Error("uninstall accepts no arguments");
+    return withLifecycleLock(runUninstall);
+  }
   if (command === "version") return printVersion(args.slice(1));
-  if (command === "help" || command === "--help" || command === "-h") return printHelp();
+  if (command === "help" || command === "--help" || command === "-h") {
+    if (args.length !== 1) throw new Error(`${command} accepts no arguments`);
+    return printHelp();
+  }
   if (command && !command.startsWith("-")) throw new Error(`unknown command: ${command}`);
   await run(parseConfig(args));
 }
 
-function parseConfig(args: string[]): AppConfig {
+export function parseConfig(args: string[]): AppConfig {
   const valueFlags = new Set(["--port", "--model", "--effort", "--tunnel-id", "--tunnel-url"]);
   const booleanFlags = new Set(["--no-tunnel", "--no-web-search", "--verbose"]);
+  const seen = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
+    if (seen.has(argument)) throw new Error(`duplicate option: ${argument}`);
+    seen.add(argument);
     if (booleanFlags.has(argument)) continue;
     if (!valueFlags.has(argument)) throw new Error(`unknown option: ${argument}`);
     const next = args[index + 1];
@@ -49,8 +97,10 @@ function parseConfig(args: string[]): AppConfig {
     const index = args.indexOf(flag);
     return index >= 0 ? args[index + 1] : undefined;
   };
-  const port = Number.parseInt(value("--port") ?? "0", 10);
-  if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("--port must be between 0 and 65535");
+  const portValue = value("--port") ?? "0";
+  if (!/^\d+$/.test(portValue)) throw new Error("--port must use integer syntax between 0 and 65535");
+  const port = Number(portValue);
+  if (!Number.isSafeInteger(port) || port > 65535) throw new Error("--port must use integer syntax between 0 and 65535");
   const effort = value("--effort") as ReasoningEffort | undefined;
   if (effort && !isReasoningEffort(effort)) throw new Error("invalid --effort");
   const tunnelId = value("--tunnel-id") ?? process.env.CURSOR_CODEX_LOCAL_TUNNEL_ID ?? null;
@@ -78,6 +128,11 @@ async function run(config: AppConfig): Promise<void> {
   if (process.platform !== "darwin") throw new Error("cursor-codex-local currently supports macOS only");
   const releaseLock = await acquireProcessLock();
   const logger = new Logger(config.verbose);
+  await enforceProxyLogLimit().catch((error) => logger.warn(`could not cap proxy.log: ${errorMessage(error)}`));
+  const logGuard = setInterval(() => {
+    void enforceProxyLogLimit().catch((error) => logger.warn(`could not cap proxy.log: ${errorMessage(error)}`));
+  }, PROXY_LOG_CHECK_INTERVAL_MS);
+  logGuard.unref();
   let server: ReturnType<typeof Bun.serve> | null = null;
   let heartbeat: RuntimeHeartbeat | null = null;
   let cursorApiMode: CursorApiModeFallback | null = null;
@@ -85,10 +140,9 @@ async function run(config: AppConfig): Promise<void> {
   let upstream: CodexUpstream | null = null;
   const shutdown = shutdownSignal();
   try {
-    const [authSnapshot, keyResult, id, models] = await Promise.all([
+    const [{ keyResult, id }, authSnapshot, models] = await Promise.all([
+      preparedIdentity(),
       new CodexAuth().snapshot(),
-      new ProxyKeyStore().getOrCreate(),
-      installationId(),
       loadModels(),
     ]);
     void authSnapshot;
@@ -104,6 +158,21 @@ async function run(config: AppConfig): Promise<void> {
     }
     config.defaultModel = publishedModel.publicId;
     config.defaultReasoningEffort = MAX_MODEL_REASONING_EFFORT;
+    const clinePassKeys = await discoverClinePassKeys((service) => new ProxyKeyStore({ service }).get());
+    let clinePass: ClinePassClient | null = null;
+    if (clinePassKeys.length > 0) {
+      try {
+        clinePass = new ClinePassClient({
+          pool: new ClinePassPool(clinePassKeys),
+          onFailover: (message) => logger.warn(message),
+        });
+        logger.info(`ClinePass pool: ${clinePassKeys.length} API key${clinePassKeys.length === 1 ? "" : "s"} from macOS Keychain`);
+      } catch (error) {
+        logger.warn(`ClinePass models unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      }
+    } else {
+      logger.warn(`ClinePass models unavailable: ${CLINEPASS_KEYCHAIN_SERVICE} was not found in macOS Keychain`);
+    }
     const instanceNonce = randomUUID();
     const auth = new CodexAuth();
     upstream = new CodexUpstream(auth);
@@ -118,6 +187,7 @@ async function run(config: AppConfig): Promise<void> {
       instanceNonce,
       models,
       upstream,
+      clinePass,
       logger,
       onRateLimits: (snapshot) => {
         if (heartbeat) void heartbeat.rateLimit(snapshot).catch(() => logger.warn("could not persist Codex rate limits"));
@@ -194,8 +264,11 @@ async function run(config: AppConfig): Promise<void> {
       `Ready.\n` +
       `Build: ${BUILD_ID}\n` +
       `OpenAI Base URL: ${baseUrl}\n` +
-      `API key: stored in macOS Keychain (${keyResult.created ? "created" : "existing"}); copy with \`cursor-codex-local key copy\`\n` +
-      `Models: ${modelVariants(models).map((variant) => variant.publicId).join(", ")}\n` +
+      `API key: stored in macOS Keychain (${keyResult.created ? "created" : "existing"}); copy with \`${cliInvocation()} key copy\`\n` +
+      `Models: ${[
+        ...modelVariants(models).map((variant) => variant.publicId),
+        ...(clinePass ? CLINEPASS_MODELS.map((model) => model.publicId) : []),
+      ].join(", ")}\n` +
       `Press Ctrl-C to stop.\n`,
     );
     await shutdown.promise;
@@ -210,6 +283,7 @@ async function run(config: AppConfig): Promise<void> {
     server?.stop(true);
     upstream?.close();
     if (heartbeat) await heartbeat.stop();
+    clearInterval(logGuard);
     await releaseLock();
     shutdown.dispose();
   }
@@ -262,16 +336,61 @@ function shutdownSignal(): {
 }
 
 function printHelp(): void {
-  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup\n  version [--json]\n  models\n  key copy\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --no-web-search\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <${MAX_MODEL_PUBLIC_ID} alias>\n  --effort <${MAX_MODEL_REASONING_EFFORT}>\n  --verbose\n`);
+  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup [--no-tunnel]\n  uninstall\n  version [--json]\n  models\n  key copy|rotate|revoke\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --no-web-search\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --model <${MAX_MODEL_PUBLIC_ID} alias>\n  --effort <${MAX_MODEL_REASONING_EFFORT}>\n  --verbose\n`);
 }
 
 function printVersion(args: string[]): void {
-  if (args.some((argument) => argument !== "--json")) throw new Error("version accepts only --json");
+  if (args.length > 1 || (args.length === 1 && args[0] !== "--json")) throw new Error("version accepts at most one --json argument");
   if (args.includes("--json")) {
     process.stdout.write(`${JSON.stringify({ version: APP_VERSION, buildId: BUILD_ID })}\n`);
     return;
   }
   process.stdout.write(`cursor-codex-local ${APP_VERSION} (${BUILD_ID})\n`);
+}
+
+async function withLifecycleLock(action: () => Promise<void>): Promise<void> {
+  const release = await acquireProcessLock(LIFECYCLE_LOCK_PATH);
+  try {
+    await action();
+  } finally {
+    await release();
+  }
+}
+
+async function preparedIdentity(): Promise<{
+  keyResult: { key: string; created: boolean };
+  id: string;
+}> {
+  const store = new ProxyKeyStore();
+  const [key, id] = await Promise.all([store.get(), existingInstallationId()]);
+  if (key && id) return { keyResult: { key, created: false }, id };
+  const release = await acquireProcessLock(LIFECYCLE_LOCK_PATH);
+  try {
+    const [keyResult, preparedId] = await Promise.all([store.getOrCreate(), installationId()]);
+    return { keyResult, id: preparedId };
+  } finally {
+    await release();
+  }
+}
+
+async function enforceProxyLogLimit(): Promise<void> {
+  let info;
+  try {
+    info = await lstat(PROXY_LOG_PATH);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error("proxy.log is not a regular file");
+  if (info.size > MAX_PROXY_LOG_BYTES) await truncate(PROXY_LOG_PATH, 0);
+}
+
+function cliInvocation(): string {
+  return basename(process.execPath) === APP_NAME ? process.execPath : "bun run src/main.ts";
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 function tunnelOrigin(value: string): string {
@@ -282,7 +401,9 @@ function tunnelOrigin(value: string): string {
   return url.origin;
 }
 
-main(process.argv.slice(2)).catch((error) => {
-  process.stderr.write(`cursor-codex-local: ${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
-});
+if (import.meta.main) {
+  main(process.argv.slice(2)).catch((error) => {
+    process.stderr.write(`cursor-codex-local: ${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  });
+}

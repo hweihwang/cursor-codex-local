@@ -1,4 +1,4 @@
-import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, open, readFile, rename, rm, stat, writeFile, type FileHandle } from "node:fs/promises";
 import { dirname } from "node:path";
 
 export async function ensurePrivateDir(path: string): Promise<void> {
@@ -7,7 +7,8 @@ export async function ensurePrivateDir(path: string): Promise<void> {
 }
 
 export async function atomicWritePrivate(path: string, contents: string): Promise<void> {
-  await ensurePrivateDir(dirname(path));
+  const parent = dirname(path);
+  await ensurePrivateDir(parent);
   const temporary = `${path}.${process.pid}.${crypto.randomUUID()}.tmp`;
   let renamed = false;
   try {
@@ -21,8 +22,22 @@ export async function atomicWritePrivate(path: string, contents: string): Promis
     await rename(temporary, path);
     renamed = true;
     await chmod(path, 0o600);
+    await fsyncDirectory(parent);
   } finally {
     if (!renamed) await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+async function fsyncDirectory(path: string): Promise<void> {
+  let handle: FileHandle | undefined;
+  try {
+    handle = await open(path, "r");
+    await handle.sync();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "EINVAL" && code !== "ENOTSUP" && code !== "EISDIR") throw error;
+  } finally {
+    await handle?.close().catch(() => {});
   }
 }
 

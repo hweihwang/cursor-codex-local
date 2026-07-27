@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -9,8 +10,14 @@ import {
   persistentRunArgumentsFromProgramArguments,
   rollbackInstallation,
   type InstallLaunchAgentOptions,
+  verifyArtifactDigests,
+  vsixBuildId,
 } from "../scripts/activation.ts";
+import { checkSourceRelease } from "../scripts/build-identity.ts";
 import { replaceDirectory } from "../scripts/build.ts";
+import { parseBuildManifest, type BuildManifest } from "../src/build-id.ts";
+import { installCliSymlink } from "../src/commands.ts";
+import { main, parseConfig } from "../src/main.ts";
 
 let directory: string | null = null;
 
@@ -116,6 +123,8 @@ describe("release transactions", () => {
       "--model", "ccl-gpt",
     ]);
     expect(() => persistentRunArguments(["--model"])).toThrow("--model requires a value");
+    expect(() => persistentRunArguments(["--port", "12x"])).toThrow("integer syntax");
+    expect(() => persistentRunArguments(["--verbose", "--verbose"])).toThrow("duplicate activation option");
     expect(() => persistentRunArguments(["--unknown"])).toThrow("unsupported activation option");
     expect(persistentRunArgumentsFromProgramArguments([
       "/old/cursor-codex-local",
@@ -126,6 +135,84 @@ describe("release transactions", () => {
       "--tunnel-url", "https://example.com",
     ]);
     expect(persistentRunArgumentsFromProgramArguments({ ProgramArguments: [] })).toEqual([]);
+  });
+
+  test("strictly validates run option syntax and command arity", async () => {
+    expect(parseConfig(["--port", "65535"]).port).toBe(65535);
+    for (const port of ["12x", "1.5", "-1", "65536"]) {
+      expect(() => parseConfig(["--port", port])).toThrow("integer syntax");
+    }
+    expect(() => parseConfig(["--verbose", "--verbose"])).toThrow("duplicate option");
+    await expect(main(["models", "extra"])).rejects.toThrow("accepts no arguments");
+    await expect(main(["setup", "--no-tunnel", "extra"])).rejects.toThrow("usage:");
+    await expect(main(["key", "copy", "extra"])).rejects.toThrow("usage:");
+  });
+
+  test("verifies artifact hashes and the embedded VSIX build identity", async () => {
+    directory = await makeDirectory();
+    const buildId = "a".repeat(64);
+    const cli = join(directory, "cursor-codex-local");
+    const packageRoot = join(directory, "package");
+    const extension = join(packageRoot, "extension");
+    const vsix = join(directory, "cursor-codex-local-helper.vsix");
+    await mkdir(extension, { recursive: true });
+    await writeFile(cli, "compiled-cli");
+    await writeFile(join(extension, "package.json"), JSON.stringify({ cursorCodexLocalBuildId: buildId }));
+    await runCommand(["/usr/bin/zip", "-q", "-r", vsix, "."], packageRoot);
+    const manifest: BuildManifest = {
+      schemaVersion: 2,
+      buildId,
+      builtAt: "2026-07-27T00:00:00.000Z",
+      bunVersion: Bun.version,
+      gitCommit: "b".repeat(40),
+      dirty: true,
+      target: { platform: "darwin", arch: "arm64", minimumOsVersion: "13.0" },
+      artifacts: {
+        cli: { file: "cursor-codex-local", sha256: await digest(cli) },
+        vsix: { file: "cursor-codex-local-helper.vsix", sha256: await digest(vsix) },
+      },
+    };
+    expect(parseBuildManifest(manifest)).toEqual(manifest);
+    expect(parseBuildManifest({
+      ...manifest,
+      artifacts: { ...manifest.artifacts, cli: { ...manifest.artifacts.cli, sha256: "bad" } },
+    })).toBeNull();
+    await expect(verifyArtifactDigests(manifest, directory)).resolves.toBeUndefined();
+    expect(await vsixBuildId(vsix)).toBe(buildId);
+    await writeFile(cli, "tampered");
+    await expect(verifyArtifactDigests(manifest, directory)).rejects.toThrow("SHA-256");
+  });
+
+  test("installs a CLI symlink without overwriting collisions", async () => {
+    directory = await makeDirectory();
+    const executable = join(directory, "current", "cursor-codex-local");
+    const link = join(directory, "bin", "cursor-codex-local");
+    await mkdir(join(directory, "current"));
+    await writeFile(executable, "binary");
+    expect((await installCliSymlink(executable, link)).status).toBe("installed");
+    expect((await installCliSymlink(executable, link)).status).toBe("existing");
+    await rm(link);
+    await writeFile(link, "another program");
+    expect((await installCliSymlink(executable, link)).status).toBe("collision");
+    expect(await readFile(link, "utf8")).toBe("another program");
+  });
+
+  test("allows only clean canonical source releases", async () => {
+    directory = await makeDirectory();
+    await writeFile(join(directory, "package.json"), JSON.stringify({
+      packageManager: "bun@1.3.14",
+      engines: { bun: "1.3.14" },
+    }));
+    await runCommand(["/usr/bin/git", "init", "-q"], directory);
+    await runCommand(["/usr/bin/git", "remote", "add", "origin", "git@github.com:hweihwang/cursor-codex-local.git"], directory);
+    await runCommand(["/usr/bin/git", "add", "package.json"], directory);
+    await runCommand([
+      "/usr/bin/git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+      "commit", "-q", "-m", "initial",
+    ], directory);
+    await expect(checkSourceRelease(directory, "1.3.14")).resolves.toBeUndefined();
+    await writeFile(join(directory, "dirty.txt"), "dirty");
+    await expect(checkSourceRelease(directory, "1.3.14")).rejects.toThrow("clean Git worktree");
   });
 });
 
@@ -163,4 +250,18 @@ function fakeLaunchOptions(
       }
     },
   };
+}
+
+async function digest(path: string): Promise<string> {
+  return createHash("sha256").update(await readFile(path)).digest("hex");
+}
+
+async function runCommand(command: string[], cwd: string): Promise<void> {
+  const child = Bun.spawn(command, { cwd, stdout: "pipe", stderr: "pipe" });
+  const [exitCode, , stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (exitCode !== 0) throw new Error(`${command.join(" ")} failed: ${stderr.trim() || `exit ${exitCode}`}`);
 }

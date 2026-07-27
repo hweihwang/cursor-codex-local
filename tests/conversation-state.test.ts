@@ -154,6 +154,18 @@ describe("conversation state", () => {
     expect(continuation.turnState).toBe("newer-state");
   });
 
+  test("does not let an older request for the same turn clear newer state", () => {
+    const store = new ConversationStateStore();
+    const older = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    const newer = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    store.captureTurnState(newer.scope, "newer-state");
+    store.clear(older.scope);
+    store.clearTurnState(older.scope);
+
+    const continuation = store.prepare({ ...common, input: [user("inspect")] }, promptCacheKey, installationId);
+    expect(continuation.turnState).toBe("newer-state");
+  });
+
   test("keeps replay overnight without retaining stale turn routing", () => {
     let now = 0;
     const store = new ConversationStateStore(() => now);

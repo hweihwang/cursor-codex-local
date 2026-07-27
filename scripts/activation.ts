@@ -1,5 +1,7 @@
-import { chmod, mkdir, rename, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import type { BuildManifest } from "../src/build-id.ts";
 
 export type RunCommand = (command: string[]) => Promise<void>;
 export type RunResult = (command: string[]) => Promise<number>;
@@ -24,8 +26,11 @@ export function persistentRunArguments(args: string[]): string[] {
   const flags = new Set(["--no-tunnel", "--no-web-search", "--verbose"]);
   const valued = new Set(["--port", "--tunnel-id", "--tunnel-url", "--model", "--effort"]);
   const output: string[] = [];
+  const seen = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
     const argument = args[index]!;
+    if (seen.has(argument)) throw new Error(`duplicate activation option: ${argument}`);
+    seen.add(argument);
     if (flags.has(argument)) {
       output.push(argument);
       continue;
@@ -33,6 +38,9 @@ export function persistentRunArguments(args: string[]): string[] {
     if (valued.has(argument)) {
       const value = args[index + 1];
       if (!value || value.startsWith("--")) throw new Error(`${argument} requires a value`);
+      if (argument === "--port" && (!/^\d+$/.test(value) || Number(value) > 65535)) {
+        throw new Error("--port must use integer syntax between 0 and 65535");
+      }
       output.push(argument, value);
       index += 1;
       continue;
@@ -40,6 +48,43 @@ export function persistentRunArguments(args: string[]): string[] {
     throw new Error(`unsupported activation option: ${argument}`);
   }
   return output;
+}
+
+export async function verifyArtifactDigests(manifest: BuildManifest, directory: string): Promise<void> {
+  const expected = [
+    ["cursor-codex-local", manifest.artifacts.cli],
+    ["cursor-codex-local-helper.vsix", manifest.artifacts.vsix],
+  ] as const;
+  for (const [file, artifact] of expected) {
+    if (artifact.file !== file) throw new Error(`build manifest names an unexpected ${file} artifact`);
+    let digest: string;
+    try {
+      digest = createHash("sha256").update(await readFile(join(directory, file))).digest("hex");
+    } catch (error) {
+      throw new Error(`could not read ${file} for digest verification: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    if (digest !== artifact.sha256) throw new Error(`${file} SHA-256 does not match build.json`);
+  }
+}
+
+export async function vsixBuildId(path: string): Promise<string> {
+  const child = Bun.spawn(["/usr/bin/unzip", "-p", path, "extension/package.json"], { stdout: "pipe", stderr: "pipe" });
+  const [exitCode, stdout, stderr] = await Promise.all([
+    child.exited,
+    new Response(child.stdout).text(),
+    new Response(child.stderr).text(),
+  ]);
+  if (exitCode !== 0) throw new Error(`could not inspect helper VSIX: ${stderr.trim() || `unzip exited ${exitCode}`}`);
+  let value: unknown;
+  try {
+    value = JSON.parse(stdout) as unknown;
+  } catch (error) {
+    throw new Error(`helper VSIX package.json is invalid: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("helper VSIX package.json is invalid");
+  const buildId = (value as Record<string, unknown>).cursorCodexLocalBuildId;
+  if (typeof buildId !== "string" || !/^[0-9a-f]{64}$/.test(buildId)) throw new Error("helper VSIX does not contain a valid build identity");
+  return buildId;
 }
 
 export function persistentRunArgumentsFromProgramArguments(value: unknown): string[] {

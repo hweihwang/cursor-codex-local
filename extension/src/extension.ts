@@ -39,7 +39,7 @@ const SQLITE_TIMEOUT_MS = 2_000;
 
 let controller: KeyFixController | null = null;
 
-export async function activate(context: any): Promise<void> {
+export async function activate(context: vscode.ExtensionContext): Promise<void> {
   if (!supportedExtensionHost(process.platform, vscode.env.appName)) {
     console.warn(`[cursor-codex-local] unsupported host: ${vscode.env.appName} on ${process.platform}`);
     return;
@@ -78,7 +78,7 @@ class KeyFixController {
   private warnedMismatchUrl: string | null = null;
   private reloadRequested = false;
 
-  constructor(private readonly context: any) {
+  constructor(private readonly context: vscode.ExtensionContext) {
     this.stateDbPath = path.join(path.dirname(context.globalStorageUri.fsPath), "state.vscdb");
     this.status.command = "cursorCodexLocal.toggleMode";
     this.status.show();
@@ -215,12 +215,13 @@ class KeyFixController {
         if (canRepair) await this.reconcileCursorApiMode(userInitiated);
         if (canRepair && expected && this.warnedMismatchUrl !== expected) {
           this.warnedMismatchUrl = expected;
-          void vscode.window.showWarningMessage(
-            "Cursor's OpenAI Base URL does not match the running Codex Local endpoint.",
-            "Copy URL and Open Settings",
-          ).then(async (action: string | undefined) => {
+          void (async () => {
+            const action = await vscode.window.showWarningMessage(
+              "Cursor's OpenAI Base URL does not match the running Codex Local endpoint.",
+              "Copy URL and Open Settings",
+            );
             if (action && !this.stopped) await this.repairBaseUrl();
-          }).catch((error: unknown) => {
+          })().catch((error: unknown) => {
             console.warn(`[cursor-codex-local] warning action failed: ${String(error)}`);
           });
         }

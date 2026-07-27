@@ -78,6 +78,7 @@ export class RuntimeHeartbeat {
   async rateLimit(snapshot: RateLimitSnapshot): Promise<void> {
     if (this.stopped) return;
     const previous = this.state.rateLimit;
+    if (previous && snapshot.observedAt < previous.observedAt) return;
     this.state.rateLimit = structuredClone(snapshot);
     if (previous && sameRateLimitValues(previous, snapshot)) return;
     await this.write();

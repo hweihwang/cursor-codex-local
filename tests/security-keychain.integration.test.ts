@@ -23,6 +23,11 @@ integrationTest("creates and verifies a proxy key in a disposable Keychain", asy
     expect(Buffer.from(created.key, "base64url")).toHaveLength(32);
     expect(await store.get()).toBe(created.key);
     expect((await store.getOrCreate()).created).toBeFalse();
+    const rotated = await store.rotate();
+    expect(rotated).not.toBe(created.key);
+    expect(await store.get()).toBe(rotated);
+    expect(await store.delete()).toBeTrue();
+    expect(await store.delete()).toBeFalse();
   } finally {
     await security(["delete-keychain", keychain]).catch(() => {});
     await rm(directory, { recursive: true, force: true });

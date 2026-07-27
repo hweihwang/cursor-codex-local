@@ -4,7 +4,9 @@ import { ProxyKeyStore, validBearer } from "../src/security/keychain.ts";
 describe("proxy authentication", () => {
   test("requires an exact bearer token", () => {
     expect(validBearer(new Request("http://localhost", { headers: { authorization: "Bearer secret" } }), "secret")).toBe(true);
+    expect(validBearer(new Request("http://localhost", { headers: { authorization: "bEaReR secret" } }), "secret")).toBe(true);
     expect(validBearer(new Request("http://localhost", { headers: { authorization: "Bearer secreu" } }), "secret")).toBe(false);
+    expect(validBearer(new Request("http://localhost", { headers: { authorization: "Bearer secret extra" } }), "secret")).toBe(false);
     expect(validBearer(new Request("http://localhost"), "secret")).toBe(false);
   });
 
@@ -43,5 +45,35 @@ describe("proxy authentication", () => {
       return { exitCode: 0, stdout: "", stderr: "" };
     } });
     await expect(store.getOrCreate()).rejects.toThrow("Could not verify");
+  });
+
+  test("rotates and idempotently deletes only its configured Keychain item", async () => {
+    let stored: string | null = "old-key";
+    const calls: string[][] = [];
+    const store = new ProxyKeyStore({ service: "PROJECT_PROXY", account: "tester", runner: async (_command, args, stdin) => {
+      calls.push(args);
+      if (args[0] === "find-generic-password") {
+        return stored ? { exitCode: 0, stdout: `${stored}\n`, stderr: "" } : { exitCode: 44, stdout: "", stderr: "" };
+      }
+      if (args[0] === "delete-generic-password") {
+        if (!stored) return { exitCode: 44, stdout: "", stderr: "" };
+        stored = null;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      stored = stdin?.match(/ -w "([^"]+)"/)?.[1] ?? null;
+      return { exitCode: 0, stdout: "", stderr: "" };
+    } });
+    const rotated = await store.rotate();
+    expect(rotated).not.toBe("old-key");
+    expect(await store.delete()).toBeTrue();
+    expect(await store.delete()).toBeFalse();
+    expect(calls.find((args) => args[0] === "delete-generic-password")).toEqual([
+      "delete-generic-password", "-s", "PROJECT_PROXY", "-a", "tester",
+    ]);
+  });
+
+  test("reports precise Keychain deletion failures", async () => {
+    const store = new ProxyKeyStore({ runner: async () => ({ exitCode: 36, stdout: "", stderr: "keychain is locked" }) });
+    await expect(store.delete()).rejects.toThrow("delete the proxy key from macOS Keychain (security exited 36: keychain is locked)");
   });
 });

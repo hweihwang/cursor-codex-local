@@ -42,7 +42,7 @@ export class ProxyKeyStore {
     if (this.keychain) args.push(this.keychain);
     const result = await this.runner("/usr/bin/security", args);
     if (result.exitCode === 44) return null;
-    if (result.exitCode !== 0) throw new AppError("Could not read the proxy key from macOS Keychain");
+    if (result.exitCode !== 0) throw keychainError("read", result);
     const key = result.stdout.trim();
     return key || null;
   }
@@ -51,6 +51,27 @@ export class ProxyKeyStore {
     const existing = await this.get();
     if (existing) return { key: existing, created: false };
     const key = randomBytes(32).toString("base64url");
+    await this.store(key, "store");
+    return { key, created: true };
+  }
+
+  async rotate(): Promise<string> {
+    const key = randomBytes(32).toString("base64url");
+    await this.store(key, "rotate");
+    return key;
+  }
+
+  async delete(): Promise<boolean> {
+    const args = ["delete-generic-password", "-s", this.service, "-a", this.account];
+    if (this.keychain) args.push(this.keychain);
+    const result = await this.runner("/usr/bin/security", args);
+    if (result.exitCode === 44) return false;
+    if (result.exitCode !== 0) throw keychainError("delete", result);
+    if (await this.get() !== null) throw new AppError("Could not verify deletion of the proxy key from macOS Keychain");
+    return true;
+  }
+
+  private async store(key: string, operation: "store" | "rotate"): Promise<void> {
     const command = [
       "add-generic-password",
       "-U",
@@ -60,9 +81,8 @@ export class ProxyKeyStore {
       ...(this.keychain ? [interactiveArgument(this.keychain)] : []),
     ].join(" ");
     const result = await this.runner("/usr/bin/security", ["-i"], `${command}\n`);
-    if (result.exitCode !== 0) throw new AppError("Could not store the proxy key in macOS Keychain");
+    if (result.exitCode !== 0) throw keychainError(operation, result, false);
     if (await this.get() !== key) throw new AppError("Could not verify the proxy key in macOS Keychain");
-    return { key, created: true };
   }
 }
 
@@ -73,9 +93,25 @@ function interactiveArgument(value: string): string {
 
 export function validBearer(request: Request, expected: string): boolean {
   const authorization = request.headers.get("authorization");
-  if (!authorization?.startsWith("Bearer ")) return false;
-  const supplied = authorization.slice(7);
+  const match = authorization?.match(/^Bearer ([^\s]+)$/i);
+  if (!match) return false;
+  const supplied = match[1]!;
   const suppliedBytes = Buffer.from(supplied);
   const expectedBytes = Buffer.from(expected);
   return suppliedBytes.length === expectedBytes.length && timingSafeEqual(suppliedBytes, expectedBytes);
+}
+
+function keychainError(
+  operation: "read" | "store" | "rotate" | "delete",
+  result: { exitCode: number; stderr: string },
+  includeDetail = true,
+): AppError {
+  const action = operation === "read" ? "read"
+    : operation === "delete" ? "delete"
+    : operation === "rotate" ? "rotate"
+    : "store";
+  const detail = includeDetail ? result.stderr.trim().replaceAll(/\s+/g, " ").slice(0, 256) : "";
+  return new AppError(
+    `Could not ${action} the proxy key ${operation === "delete" ? "from" : "in"} macOS Keychain (security exited ${result.exitCode}${detail ? `: ${detail}` : ""})`,
+  );
 }

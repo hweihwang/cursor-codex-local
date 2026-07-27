@@ -7,6 +7,8 @@ const SESSION_TTL_MS = 30 * 60 * 1_000;
 const MAX_SESSION_AGE_MS = 55 * 60 * 1_000;
 const FAILURE_COOLDOWN_MS = 60_000;
 const MAX_SESSIONS = 64;
+export const MAX_UPSTREAM_FRAME_BYTES = 1024 * 1024;
+export const MAX_UPSTREAM_RESPONSE_BYTES = 64 * 1024 * 1024;
 
 export interface WebSocketLike {
   readonly readyState: number;
@@ -43,6 +45,7 @@ interface SessionRequestState {
   contextLength: number;
   outputItemKeys: Set<string>;
   propertiesFingerprint: string;
+  responseBytes: number;
   responseId: string | null;
   terminal: boolean;
 }
@@ -72,6 +75,7 @@ export class ResponsesWebSocketPool {
     }
     if (!session) {
       if (this.connecting.has(request.key)) return null;
+      if (!this.reserveSessionSlot()) return null;
       this.connecting.add(request.key);
       try {
         session = await ResponsesWebSocketSession.connect(
@@ -109,6 +113,7 @@ export class ResponsesWebSocketPool {
     this.shutdown.abort(new DOMException("Codex websocket pool closed", "AbortError"));
     for (const session of this.sessions.values()) session.terminate(false);
     this.sessions.clear();
+    this.connecting.clear();
     this.disabledUntil.clear();
   }
 
@@ -126,15 +131,26 @@ export class ResponsesWebSocketPool {
         this.sessions.delete(key);
       }
     }
-    if (this.sessions.size <= MAX_SESSIONS) return;
+    while (this.sessions.size + this.connecting.size > MAX_SESSIONS && this.evictOldestIdle()) {
+      // Keep evicting until established and connecting sessions fit the shared cap.
+    }
+  }
+
+  private reserveSessionSlot(): boolean {
+    while (this.sessions.size + this.connecting.size >= MAX_SESSIONS) {
+      if (!this.evictOldestIdle()) return false;
+    }
+    return true;
+  }
+
+  private evictOldestIdle(): boolean {
     const oldest = [...this.sessions.entries()]
       .filter(([, session]) => !session.busy)
-      .sort((left, right) => left[1].lastUsedAt - right[1].lastUsedAt);
-    for (const [key, session] of oldest) {
-      if (this.sessions.size <= MAX_SESSIONS) break;
-      session.terminate(false);
-      this.sessions.delete(key);
-    }
+      .sort((left, right) => left[1].lastUsedAt - right[1].lastUsedAt)[0];
+    if (!oldest) return false;
+    oldest[1].terminate(false);
+    this.sessions.delete(oldest[0]);
+    return true;
   }
 }
 
@@ -165,7 +181,7 @@ class ResponsesWebSocketSession {
     invalidate: () => void,
   ): Promise<ResponsesWebSocketSession> {
     if (signal?.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
-    const socket = factory(url, { headers, perMessageDeflate: true });
+    const socket = factory(url, { headers, perMessageDeflate: false });
     await waitForOpen(socket, signal);
     return new ResponsesWebSocketSession(socket, authKey, now, invalidate);
   }
@@ -193,6 +209,7 @@ class ResponsesWebSocketSession {
       contextLength: input.length,
       outputItemKeys: new Set(),
       propertiesFingerprint,
+      responseBytes: 0,
       responseId: null,
       terminal: false,
     };
@@ -221,10 +238,12 @@ class ResponsesWebSocketSession {
       }
       if (!reuse) this.terminate(failed);
     };
-    const fail = (message: string) => {
+    const fail = (failure: string | AppError) => {
       if (cleaned) return;
       cleanup(false);
-      controller?.error(new AppError(message, 502, "upstream_error", null, null, true));
+      controller?.error(failure instanceof AppError
+        ? failure
+        : new AppError(failure, 502, "upstream_error", null, null, true));
     };
     const finish = (reuse: boolean, failed = !reuse) => {
       if (cleaned) return;
@@ -241,6 +260,26 @@ class ResponsesWebSocketSession {
       const data = (rawEvent as MessageEvent).data;
       if (typeof data !== "string") {
         fail("Codex websocket returned a non-text frame");
+        return;
+      }
+      const frameBytes = Buffer.byteLength(data);
+      if (frameBytes > MAX_UPSTREAM_FRAME_BYTES) {
+        fail(new AppError(
+          `Codex websocket frame exceeded ${MAX_UPSTREAM_FRAME_BYTES} bytes`,
+          502,
+          "upstream_protocol_error",
+          "upstream_frame_too_large",
+        ));
+        return;
+      }
+      state.responseBytes += frameBytes;
+      if (state.responseBytes > MAX_UPSTREAM_RESPONSE_BYTES) {
+        fail(new AppError(
+          `Codex websocket response exceeded ${MAX_UPSTREAM_RESPONSE_BYTES} bytes`,
+          502,
+          "upstream_protocol_error",
+          "upstream_response_too_large",
+        ));
         return;
       }
       let event: JsonObject;

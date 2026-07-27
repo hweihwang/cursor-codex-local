@@ -14,8 +14,8 @@ const REASONING_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 const REASONING_CONTEXTS = new Set(["auto", "current_turn", "all_turns"]);
 const BUILT_IN_TOOL_TYPES = new Set(["web_search", "tool_search"]);
 const MAX_CLIENT_METADATA_HEADER_BYTES = 32 * 1024;
-const CURSOR_TERMINAL_TOOL = "run_terminal_command_v2";
-const CURSOR_TERMINAL_NOTIFICATION_GUIDANCE =
+export const CURSOR_TERMINAL_TOOL = "run_terminal_command_v2";
+export const CURSOR_TERMINAL_NOTIFICATION_GUIDANCE =
   "For notify_on_output, omit it unless needed; when present, pattern must be non-empty and RE2-compatible (no lookaround or backreferences).";
 
 export interface NormalizeOptions {
@@ -29,7 +29,7 @@ export interface NormalizeOptions {
 }
 
 export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): NormalizedRequest {
-  const wantsStream = raw.stream !== false;
+  const wantsStream = raw.stream === true;
   const streamOptions = asObject(raw.stream_options);
   const wantsUsage = streamOptions?.include_usage === true;
   const directResponses = Array.isArray(raw.input) && !Array.isArray(raw.messages);
@@ -545,6 +545,13 @@ function toResponsesContent(raw: unknown, role: string): JsonObject[] {
         if (detail === "auto" || detail === "low" || detail === "high" || detail === "original") inputImage.detail = detail;
         result.push(inputImage);
       }
+    } else if (role === "user" && (part.type === "input_file" || part.type === "file")) {
+      const source = asObject(part.file) ?? part;
+      const file: JsonObject = { type: "input_file" };
+      for (const key of ["file_id", "file_data", "filename"]) {
+        if (source[key] !== undefined) file[key] = structuredClone(source[key]);
+      }
+      if (file.file_id !== undefined || file.file_data !== undefined) result.push(file);
     } else if (role === "user" && part.type === "input_audio") {
       const audio = asObject(part.input_audio);
       const audioUrl = typeof part.audio_url === "string" ? part.audio_url

@@ -162,6 +162,32 @@ describe("quick tunnel", () => {
     expect(replacement.stops).toBe(1);
   });
 
+  test("retries readiness publication for a live replacement tunnel", async () => {
+    const initial = fakeTunnel();
+    const replacement = fakeTunnel();
+    const unavailable: string[] = [];
+    let publications = 0;
+    let published!: () => void;
+    const ready = new Promise<void>((resolve) => { published = resolve; });
+    const supervisor = new TunnelSupervisor({ tunnel: initial.tunnel, url: "https://old.example" }, {
+      restart: async () => ({ tunnel: replacement.tunnel, url: "https://new.example" }),
+      onUnavailable: (message) => { unavailable.push(message); },
+      onReady: () => {
+        publications += 1;
+        if (publications === 1) throw new Error("runtime write failed");
+        published();
+      },
+      sleep: async () => {},
+    });
+    supervisor.start();
+    initial.exit(1);
+    await ready;
+    expect(publications).toBe(2);
+    expect(unavailable.some((message) => message.includes("readiness publication failed"))).toBeTrue();
+    expect(replacement.stops).toBe(0);
+    await supervisor.stop();
+  });
+
   test("aborts a pending restart during shutdown", async () => {
     const initial = fakeTunnel();
     let restartSignal: AbortSignal | null = null;

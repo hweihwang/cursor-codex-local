@@ -28,4 +28,18 @@ describe("process lock", () => {
     const release = await acquireProcessLock(path);
     await release();
   });
+
+  test("reclaims a lock whose pid has been reused", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ccl-lock-"));
+    dirs.push(dir);
+    const path = join(dir, "run.lock");
+    await mkdir(path);
+    await writeFile(join(path, "owner.json"), JSON.stringify({
+      pid: process.pid,
+      token: "stale-owner",
+      startedAt: "Mon Jan  1 00:00:00 2001",
+    }));
+    const release = await acquireProcessLock(path);
+    await release();
+  });
 });

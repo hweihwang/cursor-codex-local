@@ -91,6 +91,31 @@ describe("runtime heartbeat", () => {
     }
   });
 
+  test("ignores an older identical quota snapshot", async () => {
+    directory = await mkdtemp(join(tmpdir(), "cursor-codex-local-runtime-"));
+    const runtimePath = join(directory, "runtime.json");
+    const heartbeat = new RuntimeHeartbeat(4321, {
+      appDir: directory,
+      runtimePath,
+      modePath: join(directory, "mode"),
+      heartbeatIntervalMs: 60_000,
+    });
+    const latest = {
+      limitName: "codex",
+      primary: { usedPercent: 94, windowMinutes: 300, resetsAt: 1_800_000_000 },
+      observedAt: 1_700_000_001_000,
+    };
+    await heartbeat.start();
+    try {
+      await heartbeat.rateLimit(latest);
+      await heartbeat.rateLimit({ ...latest, observedAt: latest.observedAt - 1_000 });
+      await heartbeat.ready(null);
+      expect((await readRuntimeState(runtimePath))?.rateLimit).toEqual(latest);
+    } finally {
+      await heartbeat.stop();
+    }
+  });
+
   test("persists bounded response telemetry and session totals", async () => {
     directory = await mkdtemp(join(tmpdir(), "cursor-codex-local-runtime-"));
     const runtimePath = join(directory, "runtime.json");

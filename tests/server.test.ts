@@ -85,6 +85,117 @@ describe("HTTP boundary", () => {
     ]);
   });
 
+  test("rejects oversized request structures before normalization or retention", async () => {
+    let upstreamCalls = 0;
+    const deps = dependencies();
+    deps.upstream = {
+      start: async () => {
+        upstreamCalls += 1;
+        return successfulSse();
+      },
+    };
+    const handler = createRequestHandler(deps);
+    let nested: unknown = "value";
+    for (let index = 0; index < 33; index += 1) nested = { nested };
+    const cases: Array<{ body: Record<string, unknown>; code: string }> = [
+      { body: { input: Array.from({ length: 2_049 }, () => ({})) }, code: "input_limit_exceeded" },
+      { body: { messages: Array.from({ length: 2_049 }, () => ({ role: "user", content: "x" })) }, code: "messages_limit_exceeded" },
+      {
+        body: {
+          messages: [{ role: "user", content: "x" }],
+          tools: Array.from({ length: 257 }, (_, index) => ({ type: "function", function: { name: `tool_${index}` } })),
+        },
+        code: "tools_limit_exceeded",
+      },
+      { body: { messages: [{ role: "user", content: nested }] }, code: "request_nesting_too_deep" },
+      {
+        body: {
+          input: [{ type: "message", role: "assistant", response_items: Array.from({ length: 4_096 }, () => ({})) }],
+        },
+        code: "request_history_limit_exceeded",
+      },
+      {
+        body: { prompt_cache_key: "x".repeat(4 * 1024 + 1), messages: [{ role: "user", content: "x" }] },
+        code: "conversation_identity_too_large",
+      },
+    ];
+    for (const entry of cases) {
+      const response = await handler(request("/v1/chat/completions", {
+        method: "POST",
+        body: JSON.stringify(entry.body),
+      }));
+      expect(response.status).toBe(400);
+      expect((await response.json() as any).error.code).toBe(entry.code);
+    }
+    expect(upstreamCalls).toBe(0);
+  });
+
+  test("limits concurrent requests for one conversation", async () => {
+    let started = 0;
+    let resolveStarted!: () => void;
+    let release!: () => void;
+    const allStarted = new Promise<void>((resolve) => { resolveStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const deps = dependencies();
+    deps.upstream = {
+      start: async () => {
+        started += 1;
+        if (started === 4) resolveStarted();
+        await gate;
+        return successfulSse();
+      },
+    };
+    const handler = createRequestHandler(deps);
+    const pending = Array.from({ length: 4 }, () => handler(request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-prompt-cache-key": "shared" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "x" }], stream: false }),
+    })));
+    await allStarted;
+    const rejected = await handler(request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-prompt-cache-key": "shared" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "x" }], stream: false }),
+    }));
+    expect(rejected.status).toBe(429);
+    expect((await rejected.json() as any).error.code).toBe("conversation_in_flight_limit_exceeded");
+    release();
+    expect((await Promise.all(pending)).every((response) => response.status === 200)).toBeTrue();
+  });
+
+  test("limits global concurrent authenticated requests", async () => {
+    let started = 0;
+    let resolveStarted!: () => void;
+    let release!: () => void;
+    const allStarted = new Promise<void>((resolve) => { resolveStarted = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    const deps = dependencies();
+    deps.upstream = {
+      start: async () => {
+        started += 1;
+        if (started === 32) resolveStarted();
+        await gate;
+        return successfulSse();
+      },
+    };
+    const handler = createRequestHandler(deps);
+    const pending = Array.from({ length: 32 }, (_, index) => handler(request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-prompt-cache-key": `conversation-${index}` },
+      body: JSON.stringify({ messages: [{ role: "user", content: "x" }], stream: false }),
+    })));
+    await allStarted;
+    const rejected = await handler(request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-prompt-cache-key": "overflow" },
+      body: JSON.stringify({ messages: [{ role: "user", content: "x" }], stream: false }),
+    }));
+    expect(rejected.status).toBe(429);
+    expect((await rejected.json() as any).error.code).toBe("global_in_flight_limit_exceeded");
+    release();
+    expect((await Promise.all(pending)).every((response) => response.status === 200)).toBeTrue();
+  });
+
   test("forces hidden base-model requests to max and rejects every other model", async () => {
     const bodies: any[] = [];
     const deps = dependencies();
@@ -592,6 +703,31 @@ describe("HTTP boundary", () => {
     expect(observed[0].observedAt).toBeGreaterThanOrEqual(now);
     expect(text).toContain("partial");
     expect(text).toContain("usage limit reached (codex primary limit 94% used, resets ");
+  });
+
+  test("ignores an out-of-order request quota snapshot", async () => {
+    const observed: any[] = [];
+    const deps = dependencies();
+    deps.onRateLimits = (value) => observed.push(value);
+    deps.upstream = {
+      start: async (upstreamRequest) => {
+        const latest = {
+          limitName: "codex",
+          primary: { usedPercent: 50, windowMinutes: 300, resetsAt: 1_800_000_000 },
+          observedAt: 2_000,
+        };
+        upstreamRequest.onRateLimits?.(latest);
+        upstreamRequest.onRateLimits?.({ ...latest, observedAt: 1_000 });
+        return successfulSse();
+      },
+    };
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ role: "user", content: "x" }], stream: false }),
+    }));
+    expect(response.status).toBe(200);
+    expect(observed).toHaveLength(1);
+    expect(observed[0].observedAt).toBe(2_000);
   });
 
   test("prioritizes explicit cache identity and forwards host attestation", async () => {

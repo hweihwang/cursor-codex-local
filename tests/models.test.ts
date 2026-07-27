@@ -72,4 +72,23 @@ describe("model discovery", () => {
     }
     expect(resolvePublishedModelVariant("ccl-gpt-other", models)).toBeUndefined();
   });
+
+  test("preserves model-cache read and parse diagnostics", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ccl-models-"));
+    dirs.push(dir);
+    const missing = join(dir, "missing.json");
+    await expect(loadModels(missing)).rejects.toThrow(`Could not read the Codex model cache at ${missing}`);
+
+    const malformed = join(dir, "malformed.json");
+    await writeFile(malformed, "{not-json");
+    await expect(loadModels(malformed)).rejects.toThrow(`Could not parse the Codex model cache at ${malformed}`);
+  });
+
+  test("rejects caches without usable model entries instead of publishing a fallback", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "ccl-models-"));
+    dirs.push(dir);
+    const path = join(dir, "models.json");
+    await writeFile(path, JSON.stringify({ models: [{ slug: "hidden", visibility: "hide" }] }));
+    await expect(loadModels(path)).rejects.toThrow("no visible model entries");
+  });
 });

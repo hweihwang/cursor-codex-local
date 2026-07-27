@@ -5,38 +5,63 @@ export interface SseOptions {
   firstEventTimeoutMs: number;
   idleEventTimeoutMs: number;
   signal?: AbortSignal;
+  maxEventBytes?: number;
+  maxBufferBytes?: number;
 }
+
+const DEFAULT_MAX_EVENT_BYTES = 1024 * 1024;
+const DEFAULT_MAX_BUFFER_BYTES = 2 * 1024 * 1024;
 
 export async function* parseSse(
   body: ReadableStream<Uint8Array>,
   options: SseOptions,
 ): AsyncGenerator<JsonObject> {
   const reader = body.getReader();
-  const decoder = new TextDecoder();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const maxEventBytes = options.maxEventBytes ?? DEFAULT_MAX_EVENT_BYTES;
+  const maxBufferBytes = options.maxBufferBytes ?? DEFAULT_MAX_BUFFER_BYTES;
   let buffer = "";
+  let bufferBytes = 0;
   let sawEvent = false;
   let stopped = false;
   let completed = false;
+  let deadline = Date.now() + options.firstEventTimeoutMs;
   const abort = () => void reader.cancel(options.signal?.reason).catch(() => {});
   options.signal?.addEventListener("abort", abort, { once: true });
   try {
     while (!stopped) {
-      const timeout = sawEvent ? options.idleEventTimeoutMs : options.firstEventTimeoutMs;
-      const { value, done } = await readWithTimeout(reader, timeout, options.signal);
+      const timeoutMs = sawEvent ? options.idleEventTimeoutMs : options.firstEventTimeoutMs;
+      const { value, done } = await readWithDeadline(reader, deadline, timeoutMs, options.signal);
       if (done) {
-        buffer += decoder.decode();
+        try {
+          buffer += decoder.decode();
+        } catch (error) {
+          throw malformedEncoding(error);
+        }
+        assertWithinLimit(bufferBytes, maxBufferBytes, "buffer");
+        assertWithinLimit(bufferBytes, maxEventBytes, "event");
         break;
       }
       if (!value) continue;
-      buffer += decoder.decode(value, { stream: true });
-      const extracted = extractEvents(buffer);
+      assertWithinLimit(bufferBytes + value.byteLength, maxBufferBytes, "buffer");
+      try {
+        buffer += decoder.decode(value, { stream: true });
+      } catch (error) {
+        throw malformedEncoding(error);
+      }
+      bufferBytes += value.byteLength;
+      const extracted = extractEvents(buffer, maxEventBytes);
       buffer = extracted.remainder;
+      bufferBytes -= extracted.consumedBytes;
+      assertWithinLimit(bufferBytes, maxEventBytes, "event");
+      const receivedAt = Date.now();
       for (const payload of extracted.payloads) {
         sawEvent = true;
         if (payload === "[DONE]") {
           stopped = true;
           break;
         }
+        deadline = receivedAt + options.idleEventTimeoutMs;
         yield parsePayload(payload);
       }
     }
@@ -62,11 +87,11 @@ function parsePayload(payload: string): JsonObject {
     if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("payload is not an object");
     return value as JsonObject;
   } catch (error) {
-    throw new AppError(`malformed upstream SSE JSON: ${(error as Error).message}`, 502, "upstream_protocol_error");
+    throw new AppError(`malformed upstream SSE JSON: ${(error as Error).message}`, 502, "upstream_protocol_error", null, null, true);
   }
 }
 
-function extractEvents(buffer: string): { payloads: string[]; remainder: string } {
+function extractEvents(buffer: string, maxEventBytes: number): { payloads: string[]; remainder: string; consumedBytes: number } {
   const payloads: string[] = [];
   let start = 0;
   while (true) {
@@ -75,11 +100,12 @@ function extractEvents(buffer: string): { payloads: string[]; remainder: string 
     const separator = match.exec(buffer);
     if (!separator) break;
     const event = buffer.slice(start, separator.index);
+    assertWithinLimit(Buffer.byteLength(event), maxEventBytes, "event");
     const payload = dataPayload(event);
     if (payload) payloads.push(payload);
     start = separator.index + separator[0].length;
   }
-  return { payloads, remainder: buffer.slice(start) };
+  return { payloads, remainder: buffer.slice(start), consumedBytes: Buffer.byteLength(buffer.slice(0, start)) };
 }
 
 function dataPayload(event: string): string {
@@ -90,8 +116,25 @@ function dataPayload(event: string): string {
   return lines.join("\n").trim();
 }
 
-async function readWithTimeout(
+function assertWithinLimit(bytes: number, limit: number, kind: "event" | "buffer"): void {
+  if (bytes <= limit) return;
+  throw new AppError(`upstream SSE ${kind} exceeds ${limit} bytes`, 502, "upstream_protocol_error", null, null, true);
+}
+
+function malformedEncoding(error: unknown): AppError {
+  return new AppError(
+    `malformed upstream SSE encoding: ${error instanceof Error ? error.message : String(error)}`,
+    502,
+    "upstream_protocol_error",
+    null,
+    null,
+    true,
+  );
+}
+
+async function readWithDeadline(
   reader: ReadableStreamDefaultReader<Uint8Array>,
+  deadline: number,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<{ done: boolean; value?: Uint8Array | undefined }> {
@@ -99,10 +142,12 @@ async function readWithTimeout(
   let timer: ReturnType<typeof setTimeout> | undefined;
   let onAbort: (() => void) | undefined;
   const timeout = new Promise<never>((_, reject) => {
+    const remainingMs = Math.max(0, deadline - Date.now());
     timer = setTimeout(() => {
+      const error = new AppError(`upstream SSE event timeout after ${timeoutMs}ms`, 504, "timeout_error", null, null, true);
+      reject(error);
       void reader.cancel("upstream event timeout").catch(() => {});
-      reject(new AppError(`upstream SSE event timeout after ${timeoutMs}ms`, 504, "timeout_error", null, null, true));
-    }, timeoutMs);
+    }, remainingMs);
     if (signal) {
       onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
       signal.addEventListener("abort", onAbort, { once: true });

@@ -8,6 +8,7 @@
     "exactOptionalPropertyTypes": true,
     "skipLibCheck": true,
     "allowImportingTsExtensions": true,
+    "resolveJsonModule": true,
     "types": ["bun-types"],
     "noEmit": true
   },

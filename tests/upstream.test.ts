@@ -207,6 +207,42 @@ describe("Codex upstream", () => {
     }
   });
 
+  test("bounds upstream error bodies before decoding them", async () => {
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const upstream = new CodexUpstream(auth, async () => new Response("x".repeat(64 * 1024 + 1), { status: 400 }));
+    try {
+      await upstream.start({ body: { input: [] }, promptCacheKey: "conversation", installationId: "installation" });
+      throw new Error("expected oversized error response");
+    } catch (error) {
+      expect((error as any).status).toBe(502);
+      expect((error as any).type).toBe("upstream_protocol_error");
+      expect((error as any).code).toBe("upstream_error_response_too_large");
+    }
+  });
+
+  test("enforces declared upstream response and streamed frame caps", async () => {
+    const auth = { freshSnapshot: async () => snapshot, refreshAfterUnauthorized: async () => snapshot } as any;
+    const declared = new CodexUpstream(auth, async () => new Response("", {
+      status: 200,
+      headers: { "content-length": String(64 * 1024 * 1024 + 1) },
+    }));
+    await expect(declared.start({
+      body: { input: [] },
+      promptCacheKey: "declared",
+      installationId: "installation",
+    })).rejects.toMatchObject({ code: "upstream_response_too_large", type: "upstream_protocol_error" });
+
+    const framed = new CodexUpstream(auth, async () => new Response("x".repeat(1024 * 1024 + 1), { status: 200 }));
+    const response = await framed.start({ body: { input: [] }, promptCacheKey: "frame", installationId: "installation" });
+    try {
+      await response.text();
+      throw new Error("expected oversized frame");
+    } catch (error) {
+      expect((error as any).code).toBe("upstream_frame_too_large");
+      expect((error as any).type).toBe("upstream_protocol_error");
+    }
+  });
+
   test("repairs orphan reasoning ids and clears cached state before retry", async () => {
     const bodies: any[] = [];
     let callbackBody: any;

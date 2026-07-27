@@ -27,6 +27,16 @@ const models: PublishedModel[] = [{
 }];
 
 describe("request normalization", () => {
+  test("defaults outward Chat responses to non-streaming while always streaming Codex upstream", () => {
+    const omitted = normalizeRequest({ messages: [{ role: "user", content: "hello" }] }, options);
+    expect(omitted.wantsStream).toBeFalse();
+    expect(omitted.upstream.stream).toBeTrue();
+
+    const explicit = normalizeRequest({ messages: [{ role: "user", content: "hello" }], stream: true }, options);
+    expect(explicit.wantsStream).toBeTrue();
+    expect(explicit.upstream.stream).toBeTrue();
+  });
+
   test("keeps Responses input direct while lifting instructions", () => {
     const result = normalizeRequest({
       model: "ccl-gpt-5.5-extra",
@@ -636,6 +646,25 @@ describe("request normalization", () => {
       type: "message",
       role: "user",
       content: [{ type: "input_image", image_url: "data:image/png;base64,AA==", detail: "original" }],
+    }]);
+  });
+
+  test("preserves Responses and standard Chat file parts instead of silently dropping them", () => {
+    const result = normalizeRequest({
+      messages: [{ role: "user", content: [
+        { type: "text", text: "read this" },
+        { type: "input_file", file_data: "data:application/pdf;base64,AA==", filename: "a.pdf" },
+        { type: "file", file: { file_id: "file-1", filename: "b.pdf" } },
+      ] }],
+    }, options);
+    expect(result.upstream.input).toEqual([{
+      type: "message",
+      role: "user",
+      content: [
+        { type: "input_text", text: "read this" },
+        { type: "input_file", file_data: "data:application/pdf;base64,AA==", filename: "a.pdf" },
+        { type: "input_file", file_id: "file-1", filename: "b.pdf" },
+      ],
     }]);
   });
 

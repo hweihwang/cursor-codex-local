@@ -12,9 +12,17 @@ function isAlive(pid: number): boolean {
   }
 }
 
+interface LockOwner {
+  pid: number;
+  token: string;
+  startedAt?: string;
+}
+
 export async function acquireProcessLock(path = PROCESS_LOCK_PATH): Promise<() => Promise<void>> {
   await ensurePrivateDir(dirname(path));
-  const owner = { pid: process.pid, token: crypto.randomUUID() };
+  const startedAt = await processStartedAt(process.pid);
+  if (!startedAt) throw new Error("could not identify the lock owner process");
+  const owner: LockOwner = { pid: process.pid, token: crypto.randomUUID(), startedAt };
   for (let attempt = 0; attempt < 100; attempt += 1) {
     let created = false;
     try {
@@ -33,7 +41,7 @@ export async function acquireProcessLock(path = PROCESS_LOCK_PATH): Promise<() =
       }
       if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
       const existing = await readOwner(path);
-      if (existing && isAlive(existing.pid)) {
+      if (existing && await ownerIsAlive(existing)) {
         throw new Error(`another cursor-codex-local process is running (pid ${existing.pid})`);
       }
       if (!existing && Date.now() - await lockMtime(path) < 2_000) {
@@ -48,7 +56,7 @@ export async function acquireProcessLock(path = PROCESS_LOCK_PATH): Promise<() =
         throw renameError;
       }
       const moved = await readOwner(quarantine);
-      if (existing?.token !== moved?.token && moved && isAlive(moved.pid)) {
+      if (existing?.token !== moved?.token && moved && await ownerIsAlive(moved)) {
         await rename(quarantine, path).catch(() => {});
         await Bun.sleep(20);
         continue;
@@ -59,15 +67,37 @@ export async function acquireProcessLock(path = PROCESS_LOCK_PATH): Promise<() =
   throw new Error("could not acquire process lock");
 }
 
-async function readOwner(path: string): Promise<{ pid: number; token: string } | null> {
+async function readOwner(path: string): Promise<LockOwner | null> {
   try {
     const value = JSON.parse(await readFile(join(path, "owner.json"), "utf8")) as Record<string, unknown>;
     return Number.isSafeInteger(value.pid) && Number(value.pid) > 0 && typeof value.token === "string"
-      ? { pid: Number(value.pid), token: value.token } : null;
+      ? {
+        pid: Number(value.pid),
+        token: value.token,
+        ...(typeof value.startedAt === "string" && value.startedAt ? { startedAt: value.startedAt } : {}),
+      }
+      : null;
   } catch {
     const legacy = Number.parseInt((await readFile(join(path, "pid"), "utf8").catch(() => "")).trim(), 10);
     return Number.isSafeInteger(legacy) && legacy > 0 ? { pid: legacy, token: `legacy:${legacy}` } : null;
   }
+}
+
+async function ownerIsAlive(owner: LockOwner): Promise<boolean> {
+  if (!isAlive(owner.pid)) return false;
+  if (!owner.startedAt) return true;
+  return await processStartedAt(owner.pid) === owner.startedAt;
+}
+
+async function processStartedAt(pid: number): Promise<string | null> {
+  const child = Bun.spawn(["/bin/ps", "-p", String(pid), "-o", "lstart="], {
+    stdout: "pipe",
+    stderr: "ignore",
+  });
+  const [exitCode, stdout] = await Promise.all([child.exited, new Response(child.stdout).text()]);
+  if (exitCode !== 0) return null;
+  const value = stdout.trim();
+  return value || null;
 }
 
 async function lockMtime(path: string): Promise<number> {

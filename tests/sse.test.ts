@@ -46,4 +46,47 @@ describe("SSE parser", () => {
     }).toThrow("malformed upstream SSE JSON");
     expect(cancelled).toBeTrue();
   });
+
+  test("uses an absolute first-event deadline despite trickled bytes", async () => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder();
+        controller.enqueue(encoder.encode("d"));
+        timer = setInterval(() => controller.enqueue(encoder.encode("x")), 4);
+      },
+      cancel() {
+        if (timer) clearInterval(timer);
+      },
+    });
+    const startedAt = Date.now();
+    await expect(async () => {
+      for await (const _ of parseSse(stream, { firstEventTimeoutMs: 25, idleEventTimeoutMs: 25 })) void _;
+    }).toThrow("event timeout after 25ms");
+    expect(Date.now() - startedAt).toBeLessThan(500);
+  });
+
+  test("bounds individual SSE events", async () => {
+    const stream = fragmented([`data: {"value":"${"x".repeat(64)}"}\n\n`]);
+    await expect(async () => {
+      for await (const _ of parseSse(stream, {
+        firstEventTimeoutMs: 100,
+        idleEventTimeoutMs: 100,
+        maxEventBytes: 32,
+        maxBufferBytes: 256,
+      })) void _;
+    }).toThrow("SSE event exceeds 32 bytes");
+  });
+
+  test("bounds the pending SSE buffer before an event arrives", async () => {
+    const stream = fragmented(["data: ", "x".repeat(64)]);
+    await expect(async () => {
+      for await (const _ of parseSse(stream, {
+        firstEventTimeoutMs: 100,
+        idleEventTimeoutMs: 100,
+        maxEventBytes: 256,
+        maxBufferBytes: 32,
+      })) void _;
+    }).toThrow("SSE buffer exceeds 32 bytes");
+  });
 });

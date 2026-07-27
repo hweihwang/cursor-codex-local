@@ -20,6 +20,7 @@ interface ReplayTurn {
 interface StateEntry {
   lastSeenAt: number;
   currentTurnId: string;
+  scopeVersion: number;
   turnStartedAt: number;
   turnState: string | null;
   turnStateCapturedAt: number | null;
@@ -30,6 +31,7 @@ interface StateEntry {
 export interface ConversationScope {
   key: string;
   requestFingerprint: string;
+  version: number;
   turnId: string;
 }
 
@@ -60,10 +62,10 @@ export class ConversationStateStore {
     }
     const turnId = prefixFingerprints[lastUserIndex >= 0 ? lastUserIndex + 1 : input.length]!;
     const key = `${String(body.model ?? "")}\0${promptCacheKey}`;
-    const scope = { key, requestFingerprint, turnId };
     const entry = this.entries.get(key) ?? {
       lastSeenAt: now,
       currentTurnId: turnId,
+      scopeVersion: 0,
       turnStartedAt: now,
       turnState: null,
       turnStateCapturedAt: null,
@@ -76,6 +78,8 @@ export class ConversationStateStore {
       entry.turnState = null;
       entry.turnStateCapturedAt = null;
     }
+    entry.scopeVersion += 1;
+    const scope = { key, requestFingerprint, version: entry.scopeVersion, turnId };
     const turnState = currentTurnState(entry, now);
     entry.lastSeenAt = now;
     this.entries.set(key, entry);
@@ -116,7 +120,7 @@ export class ConversationStateStore {
     if (!value || value.length > 64 * 1024) return;
     const entry = this.entries.get(scope.key);
     const now = this.now();
-    if (!entry || entry.currentTurnId !== scope.turnId || currentTurnState(entry, now)) return;
+    if (!ownsScope(entry, scope) || currentTurnState(entry, now)) return;
     entry.turnState = value;
     entry.turnStateCapturedAt = now;
     entry.lastSeenAt = now;
@@ -124,7 +128,7 @@ export class ConversationStateStore {
 
   clearTurnState(scope: ConversationScope): void {
     const entry = this.entries.get(scope.key);
-    if (!entry || entry.currentTurnId !== scope.turnId) return;
+    if (!ownsScope(entry, scope)) return;
     entry.turnState = null;
     entry.turnStateCapturedAt = null;
     entry.lastSeenAt = this.now();
@@ -132,7 +136,7 @@ export class ConversationStateStore {
 
   record(scope: ConversationScope, rawItems: readonly JsonObject[]): void {
     const entry = this.entries.get(scope.key);
-    if (!entry) return;
+    if (!ownsScope(entry, scope)) return;
     const items = normalizeReplayItems(rawItems);
     if (items.length === 0) return;
     const callIds = items.flatMap((item) => isClientToolCall(item) && typeof item.call_id === "string" ? [item.call_id] : []);
@@ -161,7 +165,7 @@ export class ConversationStateStore {
 
   clear(scope: ConversationScope): void {
     const entry = this.entries.get(scope.key);
-    if (!entry) return;
+    if (!ownsScope(entry, scope)) return;
     entry.turns = [];
     entry.bytes = 0;
     entry.turnState = null;
@@ -182,6 +186,10 @@ export class ConversationStateStore {
       totalBytes -= entry.bytes;
     }
   }
+}
+
+function ownsScope(entry: StateEntry | undefined, scope: ConversationScope): entry is StateEntry {
+  return !!entry && entry.currentTurnId === scope.turnId && entry.scopeVersion === scope.version;
 }
 
 function currentTurnState(entry: StateEntry, now: number): string | null {

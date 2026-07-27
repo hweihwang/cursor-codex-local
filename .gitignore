@@ -4,3 +4,11 @@ dist/
 *.vsix
 coverage/
 *.log
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.cer
+*.mobileprovision
+auth.json

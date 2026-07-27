@@ -1,0 +1,32 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: macos-14
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.3.14
+      - run: bun install --frozen-lockfile
+      - run: bun audit
+      - run: bun test
+      - run: bun run typecheck
+      - run: bun run build
+      - name: Inspect local-only artifacts
+        run: |
+          test -x dist/cursor-codex-local
+          test -f dist/cursor-codex-local-helper.vsix
+          test -f dist/build.json
+          test -f dist/LICENSE
+          test -f dist/THIRD_PARTY_NOTICES.md
+          test "$(/usr/bin/codesign -dv --verbose=2 dist/cursor-codex-local 2>&1 | /usr/bin/grep -c 'Signature=adhoc')" -eq 1
