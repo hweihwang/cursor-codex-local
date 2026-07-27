@@ -28,7 +28,7 @@
     "check": "bun test && tsc --noEmit && bun run build"
   },
   "devDependencies": {
-    "@types/vscode": "1.90.0",
+    "@types/vscode": "1.125.0",
     "bun-types": "1.3.14",
     "typescript": "5.9.3"
   },
