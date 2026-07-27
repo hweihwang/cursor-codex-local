@@ -94,7 +94,7 @@ function canonicalRepository(value: string): string | null {
   try {
     const url = new URL(normalized);
     return url.hostname.toLowerCase() === "github.com"
-      ? `${url.hostname.toLowerCase()}${url.pathname}`.replace(/^github\.com\//, "github.com/")
+      ? `${url.hostname.toLowerCase()}${url.pathname}`
       : null;
   } catch {
     return null;

@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { APP_VERSION } from "../src/constants.ts";
 import { CodexUpstream } from "../src/upstream.ts";
 
 const snapshot = { accessToken: "token-1", accountId: "account-1", expiresAt: null };
@@ -28,7 +29,7 @@ describe("Codex upstream", () => {
     expect(headers.get("x-codex-installation-id")).toBe("installation");
     expect(headers.get("openai-beta")).toBeNull();
     expect(headers.get("originator")).toBe("cursor_codex_local");
-    expect(headers.get("user-agent")).toStartWith("cursor-codex-local/0.1.1 (");
+    expect(headers.get("user-agent")).toStartWith(`cursor-codex-local/${APP_VERSION} (`);
   });
 
   test("retries explicit invalid reasoning once without poisoned content", async () => {
