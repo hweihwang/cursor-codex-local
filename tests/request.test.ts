@@ -2,11 +2,13 @@ import { describe, expect, test } from "bun:test";
 import type { PublishedModel } from "../src/models.ts";
 import { normalizeToolName } from "../src/protocol/ids.ts";
 import { normalizeRequest } from "../src/protocol/request.ts";
+import type { JsonObject } from "../src/types.ts";
 
 const options = {
   installationId: "11111111-1111-4111-8111-111111111111",
   defaultModel: "ccl-gpt-5.5",
   defaultReasoningEffort: "high" as const,
+  upstreamModel: "gpt-5.5",
 };
 
 const models: PublishedModel[] = [{
@@ -27,6 +29,88 @@ const models: PublishedModel[] = [{
 }];
 
 describe("request normalization", () => {
+  test("generic Responses preserves Cursor search and explicit controls without fabricating Codex metadata", () => {
+    const result = normalizeRequest({
+      model: "public-alias",
+      messages: [{ role: "user", content: "search" }],
+      tools: [{ type: "function", function: { name: "WebSearch", parameters: { type: "object" } } }],
+      tool_choice: { type: "function", function: { name: "WebSearch" } },
+      client_metadata: { "x-codex-window-id": "private" },
+    }, {
+      ...options,
+      publicModel: "public-alias",
+      upstreamModel: "gpt-upstream",
+      selectedModel: null,
+      fixedReasoningEffort: null,
+      injectNativeWebSearch: false,
+      genericResponses: true,
+    });
+    expect(result.upstream.model).toBe("gpt-upstream");
+    expect(result.upstream.client_metadata).toBeUndefined();
+    expect(result.upstream.reasoning).toBeUndefined();
+    expect(result.upstream.parallel_tool_calls).toBeUndefined();
+    expect((result.upstream.tools as JsonObject[]).map((tool) => tool.name)).toEqual(["WebSearch"]);
+    expect(result.upstream.tool_choice).toEqual({ type: "function", name: "WebSearch" });
+    expect(result.suppressedClientWebSearchTools).toBe(0);
+  });
+
+  test("generic Responses preserves standard output controls for direct and Chat-shaped input", () => {
+    const genericOptions = {
+      ...options,
+      publicModel: "public-alias",
+      upstreamModel: "provider-model",
+      selectedModel: null,
+      fixedReasoningEffort: null,
+      injectNativeWebSearch: false,
+      genericResponses: true,
+    };
+    const controls = {
+      max_output_tokens: 1234,
+      max_tool_calls: 7,
+      metadata: { purpose: "test" },
+      safety_identifier: "safe-user",
+      temperature: 0.4,
+      top_logprobs: 3,
+      top_p: 0.8,
+      truncation: "auto",
+      user: "legacy-user",
+    };
+    const direct = normalizeRequest({ input: [{ role: "user", content: "hello" }], ...controls }, genericOptions);
+    const chat = normalizeRequest({ messages: [{ role: "user", content: "hello" }], ...controls }, genericOptions);
+    for (const result of [direct, chat]) {
+      for (const [field, value] of Object.entries(controls)) expect(result.upstream[field]).toEqual(value);
+      expect(result.upstream.store).toBe(false);
+      expect(result.upstream.stream).toBe(true);
+    }
+  });
+
+  test("generic Responses preserves official hosted tools and defers model-specific cache validation", () => {
+    const tools = [
+      { type: "file_search", vector_store_ids: ["vs_1"], max_num_results: 4 },
+      { type: "code_interpreter", container: { type: "auto" } },
+      { type: "image_generation", quality: "high" },
+      { type: "mcp", server_label: "docs", server_url: "https://mcp.example.test" },
+      { type: "web_search_preview", search_context_size: "medium" },
+    ];
+    const result = normalizeRequest({
+      input: [{ role: "user", content: "research" }],
+      tools,
+      prompt_cache_options: { mode: "provider-specific", ttl: "2h" },
+      prompt_cache_retention: "provider-specific",
+    }, {
+      ...options,
+      publicModel: "public-alias",
+      upstreamModel: "provider-model",
+      selectedModel: null,
+      fixedReasoningEffort: null,
+      injectNativeWebSearch: false,
+      genericResponses: true,
+    });
+    expect(result.upstream.tools).toEqual(tools);
+    expect(result.upstream.prompt_cache_options).toEqual({ mode: "provider-specific", ttl: "2h" });
+    expect(result.upstream.prompt_cache_retention).toBe("provider-specific");
+  });
+
   test("defaults outward Chat responses to non-streaming while always streaming Codex upstream", () => {
     const omitted = normalizeRequest({ messages: [{ role: "user", content: "hello" }] }, options);
     expect(omitted.wantsStream).toBeFalse();
@@ -307,7 +391,7 @@ describe("request normalization", () => {
       tool_choice: "none",
     }, { ...options, defaultReasoningEffort: null, models: [searchModel] });
     expect(disabled.upstream.tools).toBeUndefined();
-    expect(disabled.upstream.tool_choice).toBe("auto");
+    expect(disabled.upstream.tool_choice).toBe("none");
     expect(disabled.injectedWebSearch).toBeFalse();
     expect(disabled.sendResponsesLiteHeader).toBeTrue();
 
@@ -317,6 +401,7 @@ describe("request normalization", () => {
       tools: [],
     }, { ...options, defaultReasoningEffort: null, models: [searchModel] });
     expect(explicitlyEmpty.upstream.tools).toBeUndefined();
+    expect(explicitlyEmpty.upstream.tool_choice).toBe("auto");
     expect(explicitlyEmpty.injectedWebSearch).toBeFalse();
     expect(explicitlyEmpty.sendResponsesLiteHeader).toBeTrue();
 
@@ -364,7 +449,7 @@ describe("request normalization", () => {
       input: [{ role: "user", content: "hello" }],
       stream_options: { include_usage: true, reasoning_summary_delivery: "sequential_cutoff" },
       prompt_cache_options: { mode: "implicit", ttl: "30m" },
-    }, options);
+    }, { ...options, upstreamModel: "gpt-5.6-sol" });
     expect(result.wantsUsage).toBe(true);
     expect(result.upstream.stream_options).toEqual({ reasoning_summary_delivery: "sequential_cutoff" });
     expect(result.upstream.prompt_cache_options).toEqual({ mode: "implicit", ttl: "30m" });
@@ -402,7 +487,7 @@ describe("request normalization", () => {
         content: [{ type: "text", text: "stable", prompt_cache_breakpoint: { mode: "explicit" } }],
       }],
       prompt_cache_options: { mode: "explicit" },
-    }, options);
+    }, { ...options, upstreamModel: "gpt-5.6-sol" });
     expect((((modern.upstream.input as any[])[0].content as any[])[0]).prompt_cache_breakpoint).toEqual({ mode: "explicit" });
   });
 

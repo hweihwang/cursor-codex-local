@@ -33,6 +33,7 @@ export async function* parseSse(
       const timeoutMs = sawEvent ? options.idleEventTimeoutMs : options.firstEventTimeoutMs;
       const { value, done } = await readWithDeadline(reader, deadline, timeoutMs, options.signal);
       if (done) {
+        if (options.signal?.aborted) throw options.signal.reason ?? new DOMException("Aborted", "AbortError");
         try {
           buffer += decoder.decode();
         } catch (error) {

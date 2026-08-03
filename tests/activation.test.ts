@@ -17,7 +17,8 @@ import { checkSourceRelease } from "../scripts/build-identity.ts";
 import { replaceDirectory } from "../scripts/build.ts";
 import { parseBuildManifest, type BuildManifest } from "../src/build-id.ts";
 import { installCliSymlink } from "../src/commands.ts";
-import { main, parseConfig } from "../src/main.ts";
+import { main, parseConfig, stopServerGracefully } from "../src/main.ts";
+import { activationNoReadyReason, waitForRuntime } from "../scripts/activate.ts";
 
 let directory: string | null = null;
 
@@ -120,7 +121,6 @@ describe("release transactions", () => {
       "--verbose",
       "--tunnel-id", "id",
       "--tunnel-url", "https://example.com",
-      "--model", "ccl-gpt",
     ]);
     expect(() => persistentRunArguments(["--model"])).toThrow("--model requires a value");
     expect(() => persistentRunArguments(["--port", "12x"])).toThrow("integer syntax");
@@ -137,15 +137,73 @@ describe("release transactions", () => {
     expect(persistentRunArgumentsFromProgramArguments({ ProgramArguments: [] })).toEqual([]);
   });
 
+  test("new LaunchAgents strip removed behavior flags and allow the bounded drain timeout", async () => {
+    directory = await makeDirectory();
+    const launchAgentPath = join(directory, "LaunchAgents", "local.test.plist");
+    const transaction = await installLaunchAgent("/new/bin", persistentRunArguments([
+      "--model", "old-model", "--effort", "max", "--no-web-search", "--verbose",
+    ]), fakeLaunchOptions(directory, launchAgentPath, []));
+    try {
+      const plist = await readFile(launchAgentPath, "utf8");
+      expect(plist).toContain("<key>ExitTimeOut</key>\n  <integer>15</integer>");
+      expect(plist).toContain("--verbose");
+      expect(plist).not.toContain("--model");
+      expect(plist).not.toContain("--effort");
+      expect(plist).not.toContain("--no-web-search");
+    } finally {
+      await transaction.commit();
+    }
+  });
+
   test("strictly validates run option syntax and command arity", async () => {
     expect(parseConfig(["--port", "65535"]).port).toBe(65535);
     for (const port of ["12x", "1.5", "-1", "65536"]) {
       expect(() => parseConfig(["--port", port])).toThrow("integer syntax");
     }
     expect(() => parseConfig(["--verbose", "--verbose"])).toThrow("duplicate option");
-    await expect(main(["models", "extra"])).rejects.toThrow("accepts no arguments");
+    await expect(main(["models", "extra"])).rejects.toThrow("usage:");
     await expect(main(["setup", "--no-tunnel", "extra"])).rejects.toThrow("usage:");
     await expect(main(["key", "copy", "extra"])).rejects.toThrow("usage:");
+  });
+
+  test("graceful server stop forces active connections only after the drain deadline", async () => {
+    const calls: boolean[] = [];
+    const server = {
+      stop(force = false) {
+        calls.push(force);
+        return Promise.resolve();
+      },
+    } as unknown as ReturnType<typeof Bun.serve>;
+    await stopServerGracefully(server, async () => true);
+    expect(calls).toEqual([false]);
+    calls.length = 0;
+    await stopServerGracefully(server, async () => false);
+    expect(calls).toEqual([false, true]);
+  });
+
+  test("fails activation immediately with bounded provider reasons when the new daemon has no ready providers", async () => {
+    const now = 1_700_000_000_000;
+    const runtime = {
+      buildId: "new-build",
+      pid: 123,
+      port: 4321,
+      lastSeenAt: now,
+      status: "error",
+      tunnelUrl: null,
+      lastError: "No providers are ready",
+      providers: [{ name: "Work\nAPI", ready: false, reason: "credential is missing" }],
+    };
+    expect(activationNoReadyReason(runtime)).toBe("Work API: credential is missing");
+    await expect(waitForRuntime("new-build", 10_000, {
+      readRuntime: async () => runtime,
+      now: () => now,
+      processAlive: () => true,
+      sleep: async () => { throw new Error("should not wait"); },
+    })).rejects.toThrow("activated proxy has no ready providers: Work API: credential is missing");
+    expect(activationNoReadyReason({
+      ...runtime,
+      providers: [{ name: "Ready", ready: true, reason: null }],
+    })).toBeNull();
   });
 
   test("verifies artifact hashes and the embedded VSIX build identity", async () => {

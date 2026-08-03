@@ -10,9 +10,17 @@ const ALLOWED_FIELDS = new Set([
   "reasoning", "store", "stream", "include", "service_tier", "prompt_cache_key",
   "text", "client_metadata", "prompt_cache_options", "prompt_cache_retention",
 ]);
+const GENERIC_RESPONSES_CONTROL_FIELDS = new Set([
+  "max_output_tokens", "max_tool_calls", "metadata", "safety_identifier", "temperature",
+  "top_logprobs", "top_p", "truncation", "user",
+]);
 const REASONING_SUMMARIES = new Set(["auto", "concise", "detailed", "none"]);
 const REASONING_CONTEXTS = new Set(["auto", "current_turn", "all_turns"]);
 const BUILT_IN_TOOL_TYPES = new Set(["web_search", "tool_search"]);
+const GENERIC_RESPONSES_HOSTED_TOOL_TYPES = new Set([
+  "apply_patch", "code_interpreter", "computer", "computer_use", "computer_use_preview",
+  "file_search", "image_generation", "mcp", "shell", "web_search_preview",
+]);
 const MAX_CLIENT_METADATA_HEADER_BYTES = 32 * 1024;
 export const CURSOR_TERMINAL_TOOL = "run_terminal_command_v2";
 export const CURSOR_TERMINAL_NOTIFICATION_GUIDANCE =
@@ -26,6 +34,12 @@ export interface NormalizeOptions {
   conversationIdentity?: string | null;
   injectNativeWebSearch?: boolean;
   requirePublishedModel?: boolean;
+  publicModel?: string;
+  upstreamModel?: string;
+  selectedModel?: PublishedModel | null;
+  fixedReasoningEffort?: ReasoningEffort | null;
+  priority?: boolean;
+  genericResponses?: boolean;
 }
 
 export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): NormalizedRequest {
@@ -37,31 +51,40 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     throw new AppError('request must contain an "input" or "messages" array', 400, "invalid_request_error");
   }
 
-  const requestedPublicModel = typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : options.defaultModel;
-  const fast = requestedPublicModel.endsWith("-extra");
+  const requestedPublicModel = options.publicModel
+    ?? (typeof raw.model === "string" && raw.model.trim() ? raw.model.trim() : options.defaultModel);
+  const fast = options.priority === true || (options.publicModel === undefined && requestedPublicModel.endsWith("-extra"));
   const selectedPublicModel = fast ? requestedPublicModel.slice(0, -6) : requestedPublicModel;
   if (options.models && options.requirePublishedModel && !resolvePublishedModelVariant(selectedPublicModel, options.models)) {
     throw new AppError(`Model name is not valid: "${selectedPublicModel}"`, 400, "invalid_request_error", "model_not_found");
   }
   const selectedVariant = options.models ? resolveModelVariant(selectedPublicModel, options.models) : undefined;
-  const selectedModel = selectedVariant?.model;
-  const publicModel = selectedVariant?.publicId ?? selectedPublicModel;
-  const upstreamModel = selectedModel?.slug ?? resolveUpstreamModel(selectedPublicModel);
+  const selectedModel = options.selectedModel ?? selectedVariant?.model;
+  const publicModel = options.publicModel ?? selectedVariant?.publicId ?? selectedPublicModel;
+  const upstreamModel = selectedModel?.slug ?? options.upstreamModel;
+  if (!upstreamModel) {
+    throw new AppError("request normalization requires an explicitly routed upstream model", 500, "server_error");
+  }
   const toolNames = new IdentifierMap(normalizeToolName);
-  const suppressedClientWebSearchTools = clientWebSearchDeclarationCount(raw.tools);
   const permitsInjectedTools = raw.tool_choice !== "none"
     && !(Array.isArray(raw.tools) && raw.tools.length === 0);
+  const useNativeWebSearch = options.injectNativeWebSearch !== false
+    && permitsInjectedTools
+    && selectedModel?.supportsWebSearch === true;
+  const suppressedClientWebSearchTools = useNativeWebSearch ? clientWebSearchDeclarationCount(raw.tools) : 0;
   const nativeWebSearch = addNativeWebSearch(
-    normalizeTools(raw.tools, toolNames),
+    normalizeTools(raw.tools, toolNames, useNativeWebSearch, options.genericResponses === true),
     selectedModel,
-    options.injectNativeWebSearch !== false && permitsInjectedTools,
+    useNativeWebSearch,
   );
   const tools = nativeWebSearch.tools;
 
   const out: JsonObject = {};
   if (directResponses) {
     for (const [key, value] of Object.entries(raw)) {
-      if (ALLOWED_FIELDS.has(key)) out[key] = structuredClone(value);
+      if (ALLOWED_FIELDS.has(key) || (options.genericResponses && GENERIC_RESPONSES_CONTROL_FIELDS.has(key))) {
+        out[key] = structuredClone(value);
+      }
     }
     const lifted = liftInstructions(out.input, out.instructions);
     out.input = sanitizeInput(lifted.input, toolNames);
@@ -71,8 +94,10 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     out.input = sanitizeInput(converted.input, toolNames);
     out.instructions = converted.instructions;
     if (raw.text !== undefined) out.text = structuredClone(raw.text);
+    if (options.genericResponses) copyGenericResponsesControls(raw, out);
   }
   if (raw.client_metadata !== undefined) out.client_metadata = normalizeClientMetadata(raw.client_metadata);
+  if (options.genericResponses) delete out.client_metadata;
   if (out.instructions === "") delete out.instructions;
 
   out.model = upstreamModel;
@@ -89,6 +114,9 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     throw new AppError(`priority service tier is not supported by ${publicModel}`, 400, "invalid_request_error");
   }
   if (fast || raw.service_tier === "priority") out.service_tier = "priority";
+  else if (options.genericResponses && typeof raw.service_tier === "string" && /^[a-z][a-z0-9_-]{0,63}$/.test(raw.service_tier)) {
+    out.service_tier = raw.service_tier;
+  }
   else delete out.service_tier;
 
   const reasoning = asObject(raw.reasoning) ? { ...asObject(raw.reasoning)! } : {};
@@ -96,29 +124,41 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
   if (requestedEffort !== undefined && !isReasoningEffort(requestedEffort)) {
     throw new AppError(`unsupported reasoning effort: ${String(requestedEffort)}`, 400, "invalid_request_error");
   }
-  const effortValue = selectedVariant?.reasoningEffort ?? requestedEffort
-    ?? options.defaultReasoningEffort ?? selectedModel?.defaultReasoningEffort ?? "medium";
-  if (!isReasoningEffort(effortValue)) {
-    throw new AppError(`unsupported reasoning effort: ${String(effortValue)}`, 400, "invalid_request_error");
+  const effortValue = options.fixedReasoningEffort ?? selectedVariant?.reasoningEffort ?? requestedEffort
+    ?? (options.genericResponses ? undefined : options.defaultReasoningEffort ?? selectedModel?.defaultReasoningEffort ?? "medium");
+  if (options.genericResponses) {
+    if (effortValue !== undefined) reasoning.effort = effortValue;
+    if (reasoning.summary !== undefined && (typeof reasoning.summary !== "string" || !REASONING_SUMMARIES.has(reasoning.summary))) {
+      throw new AppError(`unsupported reasoning summary: ${String(reasoning.summary)}`, 400, "invalid_request_error");
+    }
+    if (reasoning.context !== undefined && (typeof reasoning.context !== "string" || !REASONING_CONTEXTS.has(reasoning.context))) {
+      throw new AppError(`unsupported reasoning context: ${String(reasoning.context)}`, 400, "invalid_request_error");
+    }
+    if (Object.keys(reasoning).length > 0) out.reasoning = reasoning;
+    else delete out.reasoning;
+  } else {
+    if (!isReasoningEffort(effortValue)) {
+      throw new AppError(`unsupported reasoning effort: ${String(effortValue)}`, 400, "invalid_request_error");
+    }
+    if (selectedModel && !selectedModel.supportedReasoningEfforts.includes(effortValue)) {
+      throw new AppError(
+        `reasoning effort ${effortValue} is not supported by ${publicModel}; supported values: ${selectedModel.supportedReasoningEfforts.join(", ")}`,
+        400,
+        "invalid_request_error",
+      );
+    }
+    reasoning.effort = effortValue;
+    if (reasoning.summary === undefined) reasoning.summary = "concise";
+    if (typeof reasoning.summary !== "string" || !REASONING_SUMMARIES.has(reasoning.summary)) {
+      throw new AppError(`unsupported reasoning summary: ${String(reasoning.summary)}`, 400, "invalid_request_error");
+    }
+    if (reasoning.summary === "none" || selectedModel?.supportsReasoningSummary === false) delete reasoning.summary;
+    if (reasoning.context !== undefined && (typeof reasoning.context !== "string" || !REASONING_CONTEXTS.has(reasoning.context))) {
+      throw new AppError(`unsupported reasoning context: ${String(reasoning.context)}`, 400, "invalid_request_error");
+    }
+    if (selectedModel?.useResponsesLite) reasoning.context = "all_turns";
+    out.reasoning = reasoning;
   }
-  if (selectedModel && !selectedModel.supportedReasoningEfforts.includes(effortValue)) {
-    throw new AppError(
-      `reasoning effort ${effortValue} is not supported by ${publicModel}; supported values: ${selectedModel.supportedReasoningEfforts.join(", ")}`,
-      400,
-      "invalid_request_error",
-    );
-  }
-  reasoning.effort = effortValue;
-  if (reasoning.summary === undefined) reasoning.summary = "concise";
-  if (typeof reasoning.summary !== "string" || !REASONING_SUMMARIES.has(reasoning.summary)) {
-    throw new AppError(`unsupported reasoning summary: ${String(reasoning.summary)}`, 400, "invalid_request_error");
-  }
-  if (reasoning.summary === "none" || selectedModel?.supportsReasoningSummary === false) delete reasoning.summary;
-  if (reasoning.context !== undefined && (typeof reasoning.context !== "string" || !REASONING_CONTEXTS.has(reasoning.context))) {
-    throw new AppError(`unsupported reasoning context: ${String(reasoning.context)}`, 400, "invalid_request_error");
-  }
-  if (selectedModel?.useResponsesLite) reasoning.context = "all_turns";
-  out.reasoning = reasoning;
 
   const summaryDelivery = streamOptions?.reasoning_summary_delivery;
   if (summaryDelivery !== undefined && summaryDelivery !== "sequential_cutoff") {
@@ -128,7 +168,7 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
     out.stream_options = { reasoning_summary_delivery: summaryDelivery };
   }
 
-  normalizePromptCaching(raw, out, upstreamModel);
+  normalizePromptCaching(raw, out, upstreamModel, options.genericResponses === true);
 
   const include = Array.isArray(raw.include) ? [...raw.include] : [];
   if (!include.includes("reasoning.encrypted_content")) include.push("reasoning.encrypted_content");
@@ -139,12 +179,18 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
       throw new AppError(`web_search is not supported by ${publicModel}`, 400, "invalid_request_error");
     }
     out.tools = tools;
-    out.tool_choice = normalizeToolChoice(raw.tool_choice, toolNames) ?? "auto";
-    out.parallel_tool_calls = selectedModel?.supportsParallelToolCalls === false
-      ? false : typeof raw.parallel_tool_calls === "boolean" ? raw.parallel_tool_calls : true;
+    const normalizedToolChoice = normalizeToolChoice(raw.tool_choice, toolNames, useNativeWebSearch);
+    if (!options.genericResponses || normalizedToolChoice !== undefined) {
+      out.tool_choice = normalizedToolChoice ?? "auto";
+    }
+    if (!options.genericResponses || typeof raw.parallel_tool_calls === "boolean") {
+      out.parallel_tool_calls = selectedModel?.supportsParallelToolCalls === false
+        ? false : typeof raw.parallel_tool_calls === "boolean" ? raw.parallel_tool_calls : true;
+    }
   } else {
     delete out.tools;
-    delete out.tool_choice;
+    if (raw.tool_choice === "none") out.tool_choice = "none";
+    else delete out.tool_choice;
     delete out.parallel_tool_calls;
   }
 
@@ -175,13 +221,12 @@ export function normalizeRequest(raw: JsonObject, options: NormalizeOptions): No
   };
 }
 
-export function resolveUpstreamModel(publicModel: string): string {
-  if (publicModel.startsWith("ccl-")) return publicModel.slice(4);
-  if (publicModel.startsWith("ccl/")) return publicModel.slice(4);
-  return publicModel;
-}
-
-function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
+function normalizeTools(
+  raw: unknown,
+  toolNames: IdentifierMap,
+  suppressClientWebSearch = true,
+  preserveGenericHostedTools = false,
+): JsonObject[] {
   if (!Array.isArray(raw)) return [];
   const output: JsonObject[] = [];
   for (let index = 0; index < raw.length; index += 1) {
@@ -196,7 +241,7 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
       if (typeof source.name !== "string" || !source.name.trim()) {
         throw new AppError(`tools[${index}] function name is required`, 400, "invalid_request_error");
       }
-      if (isClientWebSearchName(source.name)) continue;
+      if (suppressClientWebSearch && isClientWebSearchName(source.name)) continue;
       const name = toolNames.normalize(source.name);
       const flattened: JsonObject = {
         type: "function",
@@ -215,7 +260,7 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
       if (typeof tool.name !== "string" || !tool.name.trim()) {
         throw new AppError(`tools[${index}] custom tool name is required`, 400, "invalid_request_error");
       }
-      if (isClientWebSearchName(tool.name)) continue;
+      if (suppressClientWebSearch && isClientWebSearchName(tool.name)) continue;
       const clone = structuredClone(tool);
       clone.name = toolNames.normalize(tool.name);
       output.push(clone);
@@ -233,11 +278,12 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
         }
       }
       const retainedChildren = tool.tools.filter((child) => {
+        if (!suppressClientWebSearch) return true;
         const candidate = asObject(child);
         const source = asObject(candidate?.function) ?? candidate;
         return typeof source?.name !== "string" || !isClientWebSearchName(source.name);
       });
-      const children = normalizeTools(retainedChildren, toolNames);
+      const children = normalizeTools(retainedChildren, toolNames, suppressClientWebSearch, preserveGenericHostedTools);
       for (let childIndex = 0; childIndex < retainedChildren.length; childIndex += 1) {
         const originalChild = asObject(retainedChildren[childIndex]);
         const normalizedChild = children[childIndex];
@@ -268,7 +314,7 @@ function normalizeTools(raw: unknown, toolNames: IdentifierMap): JsonObject[] {
       output.push(structuredClone(tool));
       continue;
     }
-    if (BUILT_IN_TOOL_TYPES.has(tool.type)) {
+    if (BUILT_IN_TOOL_TYPES.has(tool.type) || (preserveGenericHostedTools && GENERIC_RESPONSES_HOSTED_TOOL_TYPES.has(tool.type))) {
       output.push(structuredClone(tool));
       continue;
     }
@@ -288,18 +334,18 @@ function addNativeWebSearch(
   return { tools: [{ type: "web_search", external_web_access: true }, ...tools], injected: true };
 }
 
-function normalizeToolChoice(raw: unknown, toolNames: IdentifierMap): unknown {
+function normalizeToolChoice(raw: unknown, toolNames: IdentifierMap, suppressClientWebSearch = true): unknown {
   if (typeof raw === "string") return raw;
   const choice = asObject(raw);
   if (!choice) return undefined;
   if (choice.type === "function") {
     const fn = asObject(choice.function);
     const original = typeof fn?.name === "string" ? fn.name : typeof choice.name === "string" ? choice.name : null;
-    if (original && isClientWebSearchName(original)) return "auto";
+    if (suppressClientWebSearch && original && isClientWebSearchName(original)) return "auto";
     if (original) return { type: "function", name: toolNames.normalize(original) };
   }
   if (choice.type === "custom" && typeof choice.name === "string") {
-    if (isClientWebSearchName(choice.name)) return "auto";
+    if (suppressClientWebSearch && isClientWebSearchName(choice.name)) return "auto";
     return { ...choice, name: toolNames.normalize(choice.name) };
   }
   if (choice.type === "namespace" && typeof choice.name === "string") {
@@ -662,11 +708,16 @@ function normalizeCacheKey(value: string): string {
     : createHash("sha256").update(value).digest("hex");
 }
 
-function normalizePromptCaching(raw: JsonObject, out: JsonObject, upstreamModel: string): void {
+function normalizePromptCaching(raw: JsonObject, out: JsonObject, upstreamModel: string, genericResponses: boolean): void {
   const supportsBreakpoints = modelSupportsPromptCacheBreakpoints(upstreamModel);
   const breakpoints = promptCacheBreakpoints(out.input);
   delete out.prompt_cache_options;
   delete out.prompt_cache_retention;
+  if (genericResponses) {
+    if (raw.prompt_cache_options !== undefined) out.prompt_cache_options = structuredClone(raw.prompt_cache_options);
+    if (raw.prompt_cache_retention !== undefined) out.prompt_cache_retention = structuredClone(raw.prompt_cache_retention);
+    return;
+  }
   if (raw.prompt_cache_options !== undefined) {
     const options = asObject(raw.prompt_cache_options);
     if (!options) throw new AppError("prompt_cache_options must be an object", 400, "invalid_request_error");
@@ -704,6 +755,12 @@ function normalizePromptCaching(raw: JsonObject, out: JsonObject, upstreamModel:
     if (!marker || marker.mode !== "explicit" || Object.keys(marker).some((key) => key !== "mode")) {
       throw new AppError('prompt_cache_breakpoint must be {"mode":"explicit"}', 400, "invalid_request_error");
     }
+  }
+}
+
+function copyGenericResponsesControls(raw: JsonObject, out: JsonObject): void {
+  for (const field of GENERIC_RESPONSES_CONTROL_FIELDS) {
+    if (raw[field] !== undefined) out[field] = structuredClone(raw[field]);
   }
 }
 

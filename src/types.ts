@@ -16,6 +16,7 @@ export interface AppConfig {
   defaultReasoningEffort: ReasoningEffort | null;
   nativeWebSearch: boolean;
   verbose: boolean;
+  deprecatedBehaviorFlags?: string[];
 }
 
 export interface RateLimitWindow {
@@ -28,6 +29,8 @@ export interface RateLimitSnapshot {
   limitName: string | null;
   primary: RateLimitWindow;
   observedAt: number;
+  providerId?: string;
+  providerType?: "codex_subscription" | "openai_responses" | "openai_chat_completions";
 }
 
 export type HttpFallbackReason = "websocket_disabled" | "incompatible_request" | "websocket_unavailable";
@@ -48,8 +51,29 @@ export interface ResponseOutputTelemetry {
   reasoningSummaries: number;
 }
 
+export type UpstreamAttemptOutcome = "succeeded" | "fallback" | "auth_error" | "quota_error" | "retryable_error" | "request_error" | "aborted";
+
+export interface UpstreamAttemptTelemetry {
+  attempt: number;
+  transport: "http" | "websocket" | null;
+  credentialPosition: number | null;
+  startedMs: number;
+  elapsedMs: number;
+  status: number | null;
+  outcome: UpstreamAttemptOutcome;
+  retryAfterMs: number | null;
+}
+
 export interface ResponseTelemetry {
   observedAt: number;
+  requestNumber?: number;
+  runNumber?: number;
+  branchNumber?: number;
+  terminalOutcome?: "completed" | "client_aborted" | "request_error" | "upstream_error";
+  status?: number | null;
+  errorCode?: string | null;
+  providerId?: string;
+  providerType?: "codex_subscription" | "openai_responses" | "openai_chat_completions";
   model: string;
   upstreamModel: string;
   reasoningEffort: string | null;
@@ -70,12 +94,32 @@ export interface ResponseTelemetry {
   suppressedClientWebSearchTools: number;
   elapsedMs: number;
   firstOutputMs: number | null;
+  requestBytes?: number;
+  contextWindowTokens?: number | null;
+  maxOutputTokens?: number | null;
+  upstreamAttempts?: UpstreamAttemptTelemetry[];
   usage: Usage | null;
   output: ResponseOutputTelemetry;
 }
 
+export interface ProviderRuntimeSummary {
+  id: string;
+  name: string;
+  type: "codex_subscription" | "openai_responses" | "openai_chat_completions";
+  ready: boolean;
+  reasonCode: string | null;
+  reason: string | null;
+  availableCredentials: number | null;
+  totalCredentials: number | null;
+  aliases: string[];
+}
+
 export interface RuntimeTelemetry {
+  terminalRequests?: number;
   completedResponses: number;
+  clientAbortedRequests?: number;
+  requestErrorResponses?: number;
+  upstreamErrorResponses?: number;
   websocketResponses: number;
   httpResponses: number;
   inputTokens: number;
@@ -90,6 +134,14 @@ export interface RuntimeTelemetry {
   nativeWebSearchFallbacks: number;
   suppressedClientWebSearchTools: number;
   replayedReasoningItems: number;
+  usageResponses?: number;
+  cacheUsageResponses?: number;
+  reasoningUsageResponses?: number;
+  firstOutputResponses?: number;
+  failedUpstreamAttempts?: number;
+  requestBytes?: number;
+  providerCostResponses?: number;
+  providerCost?: number;
   lastResponse: ResponseTelemetry | null;
   recentResponses: ResponseTelemetry[];
 }
@@ -101,12 +153,15 @@ export interface RuntimeState {
   port: number;
   startedAt: number;
   lastSeenAt: number;
-  status: "starting" | "ready" | "error";
+  status: "starting" | "ready" | "draining" | "error";
   tunnelUrl: string | null;
   customApiMode: boolean;
   lastError: string | null;
   rateLimit: RateLimitSnapshot | null;
   telemetry: RuntimeTelemetry;
+  inFlightRequests?: number;
+  defaultModel?: string | null;
+  providers?: ProviderRuntimeSummary[];
 }
 
 export interface Usage {
@@ -120,6 +175,7 @@ export interface Usage {
   completion_tokens_details?: {
     reasoning_tokens?: number;
   };
+  cost?: number;
 }
 
 export interface NormalizedRequest {

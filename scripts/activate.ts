@@ -12,7 +12,7 @@ import {
   RUNTIME_PATH,
 } from "../src/constants.ts";
 import { removeInstalledCliSymlink, runSetup, uninstallCursorHelper } from "../src/commands.ts";
-import { MAX_MODEL_PUBLIC_ID } from "../src/models.ts";
+import { ProviderConfigStore } from "../src/provider-config.ts";
 import { acquireProcessLock } from "../src/process-lock.ts";
 import { ProxyKeyStore } from "../src/security/keychain.ts";
 import {
@@ -169,30 +169,66 @@ async function verifyActivatedBoundary(port: number, buildId: string): Promise<v
     signal: AbortSignal.timeout(5_000),
   });
   const body = await modelsResponse.json().catch(() => null) as { data?: unknown } | null;
-  const hasRequiredModel = Array.isArray(body?.data) && body.data.some((model) => {
-    return !!model && typeof model === "object" && (model as { id?: unknown }).id === MAX_MODEL_PUBLIC_ID;
-  });
-  if (!modelsResponse.ok || !hasRequiredModel) {
-    throw new Error(`authenticated /v1/models did not publish ${MAX_MODEL_PUBLIC_ID} with the current Keychain key`);
+  const config = await new ProviderConfigStore().read();
+  const expected = new Set(config?.providers.flatMap((provider) => provider.models.map((model) => model.alias)) ?? []);
+  const published = Array.isArray(body?.data) ? body.data.flatMap((model) => {
+    const id = model && typeof model === "object" ? (model as { id?: unknown }).id : null;
+    return typeof id === "string" ? [id] : [];
+  }) : [];
+  if (!modelsResponse.ok || !published.some((model) => expected.has(model))) {
+    throw new Error("authenticated /v1/models did not publish a ready configured model with the current Keychain key");
   }
 }
 
-async function waitForRuntime(buildId: string, timeoutMs: number): Promise<RuntimeRecord> {
-  const deadline = Date.now() + timeoutMs;
+export async function waitForRuntime(
+  buildId: string,
+  timeoutMs: number,
+  dependencies: {
+    readRuntime?: () => Promise<unknown>;
+    now?: () => number;
+    processAlive?: (pid: number) => boolean;
+    sleep?: (milliseconds: number) => Promise<void>;
+  } = {},
+): Promise<RuntimeRecord> {
+  const now = dependencies.now ?? Date.now;
+  const readRuntime = dependencies.readRuntime ?? (() => readJson(runtimePath));
+  const isAlive = dependencies.processAlive ?? processAlive;
+  const sleep = dependencies.sleep ?? Bun.sleep;
+  const deadline = now() + timeoutMs;
   let last: RuntimeRecord | null = null;
-  while (Date.now() < deadline) {
-    last = asRuntime(await readJson(runtimePath));
-    if (
-      last
+  while (now() < deadline) {
+    last = asRuntime(await readRuntime());
+    const currentBuildIsLive = last !== null
       && last.buildId === buildId
-      && last.status === "ready"
-      && Date.now() - last.lastSeenAt >= -staleMs
-      && Date.now() - last.lastSeenAt <= staleMs
-      && processAlive(last.pid)
-    ) return last;
-    await Bun.sleep(250);
+      && now() - last.lastSeenAt >= -staleMs
+      && now() - last.lastSeenAt <= staleMs
+      && isAlive(last.pid);
+    if (currentBuildIsLive) {
+      if (last!.status === "ready") return last!;
+      const noReadyReason = activationNoReadyReason(last);
+      if (noReadyReason) throw new Error(`activated proxy has no ready providers: ${noReadyReason}`);
+    }
+    await sleep(250);
   }
   throw new Error(`activated proxy did not become ready${last?.buildId ? ` (last build ${last.buildId.slice(0, 12)})` : ""}`);
+}
+
+export function activationNoReadyReason(runtime: RuntimeRecord | null): string | null {
+  if (!runtime || runtime.status !== "error" || !Array.isArray(runtime.providers)) return null;
+  const providers: Array<{ name: string; ready: boolean; reason: string | null }> = [];
+  for (const value of runtime.providers) {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const provider = value as { name?: unknown; ready?: unknown; reason?: unknown };
+    if (
+      typeof provider.name !== "string"
+      || typeof provider.ready !== "boolean"
+      || (provider.reason !== null && typeof provider.reason !== "string")
+    ) return null;
+    providers.push({ name: provider.name, ready: provider.ready, reason: provider.reason });
+  }
+  if (providers.some((provider) => provider.ready)) return null;
+  const reasons = providers.map((provider) => `${provider.name}: ${provider.reason ?? "not ready"}`).join("; ");
+  return safeRuntimeDiagnostic(reasons || runtime.lastError) ?? "no providers are configured";
 }
 
 async function waitForLiveHelpers(buildId: string, timeoutMs: number, required: boolean): Promise<number> {
@@ -264,13 +300,15 @@ function processAlive(pid: number): boolean {
   }
 }
 
-interface RuntimeRecord {
+export interface RuntimeRecord {
   buildId: string;
   pid: number;
   port: number;
   lastSeenAt: number;
   status: string;
   tunnelUrl: string | null;
+  lastError?: unknown;
+  providers?: unknown;
 }
 
 function asRuntime(value: unknown): RuntimeRecord | null {
@@ -287,6 +325,12 @@ function asRuntime(value: unknown): RuntimeRecord | null {
     && (typeof runtime.tunnelUrl === "string" || runtime.tunnelUrl === null)
     ? runtime as RuntimeRecord
     : null;
+}
+
+function safeRuntimeDiagnostic(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  const safe = value.replaceAll(/[\x00-\x1f\x7f]/g, " ").trim().slice(0, 500);
+  return safe || null;
 }
 
 interface LiveHelper {

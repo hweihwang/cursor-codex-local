@@ -17,6 +17,8 @@ export interface ClinePassConversion {
   customToolNames: Set<string>;
 }
 
+export type ChatConversionProfile = "standard" | "kimi_preserved_thinking";
+
 const PASSTHROUGH_FIELDS = new Set([
   "temperature", "top_p", "max_tokens", "max_completion_tokens", "stop", "parallel_tool_calls",
 ]);
@@ -28,7 +30,10 @@ const KIMI_REASONING_EFFORTS: Record<string, string> = {
   max: "max",
 };
 
-export function toChatCompletionsRequest(raw: JsonObject): ClinePassConversion {
+export function toChatCompletionsRequest(
+  raw: JsonObject,
+  profile: ChatConversionProfile = "kimi_preserved_thinking",
+): ClinePassConversion {
   const toolNames = new IdentifierMap(normalizeToolName);
   const customToolNames = new Set<string>();
   const tools = convertTools(raw.tools, toolNames, customToolNames);
@@ -37,7 +42,8 @@ export function toChatCompletionsRequest(raw: JsonObject): ClinePassConversion {
   const messages = responsesMode
     ? responsesToChatMessages(raw.input, raw.instructions, toolNames, customToolNames)
     : chatHistoryMessages(Array.isArray(raw.messages) ? raw.messages : [], raw.instructions, toolNames, customToolNames);
-  backfillToolCallReasoningPlaceholders(messages);
+  if (profile === "kimi_preserved_thinking") backfillToolCallReasoningPlaceholders(messages);
+  else for (const message of messages) delete message.reasoning_content;
 
   const body: JsonObject = { messages };
   if (tools.length > 0) {
@@ -53,7 +59,7 @@ export function toChatCompletionsRequest(raw: JsonObject): ClinePassConversion {
   }
   const reasoning = asObject(raw.reasoning);
   const effort = reasoning?.effort ?? raw.reasoning_effort;
-  if (typeof effort === "string" && KIMI_REASONING_EFFORTS[effort]) {
+  if (profile === "kimi_preserved_thinking" && typeof effort === "string" && KIMI_REASONING_EFFORTS[effort]) {
     body.reasoning_effort = KIMI_REASONING_EFFORTS[effort];
   }
   return { body, reverseToolNames: toolNames.reverseMappings(), customToolNames };
@@ -631,6 +637,10 @@ export class ChatChunkMapper {
     return output;
   }
 
+  telemetryItems(): JsonObject[] {
+    return structuredClone(this.responseItems());
+  }
+
   private restoreName(name: string): string {
     return this.options.reverseToolNames.get(name) ?? name;
   }
@@ -710,7 +720,7 @@ export class ChatChunkMapper {
     for (const call of this.sortedCalls()) {
       if (!call.id || !call.name) continue;
       if (this.options.customToolNames.has(call.name)) {
-        items.push({ type: "custom_tool_call", call_id: call.id, name: call.name, input: unwrapEmulatedInput(call.arguments) });
+        items.push({ type: "custom_tool_call", call_id: call.id, name: this.restoreName(call.name), input: unwrapEmulatedInput(call.arguments) });
         continue;
       }
       if (call.name === "tool_search") {
@@ -720,7 +730,7 @@ export class ChatChunkMapper {
       items.push({
         type: "function_call",
         call_id: call.id,
-        name: call.name,
+        name: this.restoreName(call.name),
         arguments: this.restoreName(call.name) === CURSOR_TERMINAL_TOOL
           ? repairCursorToolPayload(this.restoreName(call.name), call.arguments)
           : call.arguments,
@@ -757,7 +767,7 @@ export function mapChatCompletionResponse(completion: JsonObject, options: Chunk
       if (!call || !fn || typeof call.id !== "string" || typeof fn.name !== "string") continue;
       const payload = typeof fn.arguments === "string" ? fn.arguments : JSON.stringify(fn.arguments ?? "");
       if (options.customToolNames.has(fn.name)) {
-        items.push({ type: "custom_tool_call", call_id: call.id, name: fn.name, input: unwrapEmulatedInput(payload) });
+        items.push({ type: "custom_tool_call", call_id: call.id, name: options.reverseToolNames.get(fn.name) ?? fn.name, input: unwrapEmulatedInput(payload) });
       } else if (fn.name === "tool_search") {
         items.push({ type: "tool_search_call", call_id: call.id, execution: "client", arguments: parseJsonOrObject(payload) });
       } else {
@@ -765,7 +775,7 @@ export function mapChatCompletionResponse(completion: JsonObject, options: Chunk
         items.push({
           type: "function_call",
           call_id: call.id,
-          name: fn.name,
+          name: restored,
           arguments: restored === CURSOR_TERMINAL_TOOL ? repairCursorToolPayload(restored, payload) : payload,
         });
       }

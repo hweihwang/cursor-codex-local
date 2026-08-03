@@ -1,15 +1,22 @@
 # Cursor Codex Local Helper
 
-This private companion extension performs one task: while the local proxy is healthy and custom API mode is selected, it restores Cursor's OpenAI API Key toggle when Cursor disables it.
+When activated by Cursor's desktop extension host, this macOS helper keeps custom OpenAI API mode aligned with the separately installed `cursor-codex-local` provider bridge. Cursor 3.14.7's standalone Agents window installed and listed the VSIX but did not emit a helper heartbeat in the verified run; the daemon's tested helper-absent reconciliation therefore remains required.
 
-It is bundled only by a local source build of the independent `cursor-codex-local` project. It is not published to an extension marketplace and is not affiliated with or endorsed by Cursor, OpenAI, or Microsoft.
+The helper:
 
-It supports only the macOS desktop build of Cursor. On another platform or a non-Cursor VS Code host it remains inactive and does not register commands or display a status item.
+- validates the private runtime heartbeat and matching proxy/helper build identity;
+- enables custom API mode only when at least one configured provider is ready and Cursor's stored base URL matches the current endpoint;
+- disables custom mode when runtime is missing, stale, `error`, or `draining`, including transitions to zero ready providers;
+- recovers automatically after the matching endpoint becomes ready again;
+- shows provider-attributed, content-free readiness, quota, transport, cache, reasoning, and tool telemetry;
+- coordinates multiple Cursor windows through leader election and private cross-process state.
 
-The proxy, OAuth handling, bearer key, and Cloudflare tunnel remain in the separate `cursor-codex-local` process. This extension never reads the proxy key or Codex credentials. Its status tooltip shows the latest fresh primary Codex quota snapshot plus one concise content-free response summary (transport, latency, cache/reasoning usage, and tool counts) from the proxy runtime file.
+The extension never changes Cursor's base URL or API key, stores provider credentials, logs prompts, or exposes management routes. The local daemon owns guarded endpoint/alias/default synchronization: after startup or endpoint/provider recovery, it waits for zero active bridge requests, safely restarts Cursor, updates only the targeted private application-state fields, and reopens Cursor. The loopback admin app exposes the same manual repair and built-ins controls. Cursor has no supported extension API for this setting, so the guarded integration remains version-sensitive.
 
-It also verifies that Cursor's OpenAI Base URL matches the running proxy before enabling the API-key toggle. On a mismatch it disables custom API mode, and the status bar shows **Codex URL Stale**; click it to copy the current URL and open Cursor settings. Cursor does not expose a supported extension API for mutating that private setting. A Cloudflare named tunnel avoids URL changes.
+Commands:
 
-The helper never changes the base URL or reads the API key. Uninstall it through `cursor-codex-local uninstall` so Cursor built-in mode is restored and project-owned state is removed.
+- **Cursor Codex Local: Toggle Custom API Mode**
+- **Cursor Codex Local: Copy OpenAI Base URL**
+- **Cursor Codex Local: Repair OpenAI Base URL**
 
-Multiple Cursor windows coordinate through private atomic state and a cross-process repair lock. The lock covers the final database reread, toggle, and persistence check, so simultaneous first ticks cannot double-toggle the setting. Cursor's SQLite state is opened read-only.
+The extension is bundled and installed transactionally by the root project. See the root `README.md` for provider setup, security, data handling, and source-build instructions.

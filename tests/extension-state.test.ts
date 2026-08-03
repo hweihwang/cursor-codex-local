@@ -37,6 +37,7 @@ describe("Cursor helper coordination", () => {
     expect(proxyIsReady(runtime, 111, 10)).toBe(false);
     expect(proxyIsReady({ ...runtime, lastSeenAt: 116 }, 105, 10)).toBe(false);
     expect(proxyIsReady({ ...runtime, status: "error" }, 105, 10)).toBe(false);
+    expect(proxyIsReady({ ...runtime, status: "draining" }, 105, 10)).toBe(false);
   });
 
   test("activates only in desktop Cursor on macOS", () => {
@@ -91,6 +92,14 @@ describe("Cursor helper coordination", () => {
       useOpenAIKey: true,
       openAIBaseUrl: "https://old.trycloudflare.com/v1",
     }, false)).toBeFalse();
+    expect(shouldToggleCursorApiMode(null, {
+      useOpenAIKey: true,
+      openAIBaseUrl: "https://new.trycloudflare.com/v1",
+    }, true)).toBeTrue();
+    expect(shouldToggleCursorApiMode(null, {
+      useOpenAIKey: false,
+      openAIBaseUrl: "https://new.trycloudflare.com/v1",
+    }, true)).toBeFalse();
   });
 
   test("repairs malformed multi-window state", () => {

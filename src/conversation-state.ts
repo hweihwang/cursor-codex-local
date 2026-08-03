@@ -47,6 +47,14 @@ export class ConversationStateStore {
   constructor(private readonly now: () => number = Date.now) {}
 
   prepare(body: JsonObject, promptCacheKey: string, installationId: string): PreparedConversation {
+    return this.prepareInternal(body, promptCacheKey, installationId);
+  }
+
+  prepareReplay(body: JsonObject, promptCacheKey: string): PreparedConversation {
+    return this.prepareInternal(body, promptCacheKey, null);
+  }
+
+  private prepareInternal(body: JsonObject, promptCacheKey: string, installationId: string | null): PreparedConversation {
     const now = this.now();
     this.purge(now);
     const input = objectArray(body.input);
@@ -85,6 +93,9 @@ export class ConversationStateStore {
     this.entries.set(key, entry);
 
     const replayed = applyReplay(input, entry.turns, prefixFingerprints);
+    if (installationId === null) {
+      return { body: { ...body, input: replayed }, scope, turnState: null };
+    }
     const suppliedMetadata = asObject(body.client_metadata) ? { ...asObject(body.client_metadata)! } : {};
     const suppliedWindowId = suppliedMetadata["x-codex-window-id"] ?? suppliedMetadata.window_id;
     const windowId = typeof suppliedWindowId === "string" && /^[\x20-\x7e]{1,256}$/.test(suppliedWindowId)

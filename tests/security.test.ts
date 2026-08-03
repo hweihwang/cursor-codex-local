@@ -1,5 +1,11 @@
 import { describe, expect, test } from "bun:test";
-import { ProxyKeyStore, validBearer } from "../src/security/keychain.ts";
+import {
+  ProviderCredentialStore,
+  ProxyKeyStore,
+  providerCredentialAccount,
+  validBearer,
+  type CommandRunner,
+} from "../src/security/keychain.ts";
 
 describe("proxy authentication", () => {
   test("requires an exact bearer token", () => {
@@ -75,5 +81,36 @@ describe("proxy authentication", () => {
   test("reports precise Keychain deletion failures", async () => {
     const store = new ProxyKeyStore({ runner: async () => ({ exitCode: 36, stdout: "", stderr: "keychain is locked" }) });
     await expect(store.delete()).rejects.toThrow("delete the proxy key from macOS Keychain (security exited 36: keychain is locked)");
+  });
+});
+
+describe("provider credential Keychain storage", () => {
+  test("derives a fixed account, writes through security stdin, and verifies readback", async () => {
+    const providerId = "00000000-0000-4000-8000-000000000001";
+    const credentialId = "00000000-0000-4000-8000-000000000002";
+    let stored: string | null = null;
+    const calls: Array<{ args: string[]; stdin?: string }> = [];
+    const runner: CommandRunner = async (_command, args, stdin) => {
+      calls.push({ args, ...(stdin === undefined ? {} : { stdin }) });
+      if (args[0] === "find-generic-password") {
+        return { exitCode: stored ? 0 : 44, stdout: stored ? `${stored}\n` : "", stderr: "" };
+      }
+      if (args[0] === "-i") {
+        stored = "top-secret";
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      if (args[0] === "delete-generic-password") {
+        stored = null;
+        return { exitCode: 0, stdout: "", stderr: "" };
+      }
+      throw new Error("unexpected command");
+    };
+    const store = new ProviderCredentialStore({ runner });
+    await store.set(providerId, credentialId, "top-secret");
+    expect(calls[0]!.args).toEqual(["-i"]);
+    expect(calls[0]!.stdin).toContain("top-secret");
+    expect(calls.flatMap((call) => call.args)).not.toContain("top-secret");
+    expect(providerCredentialAccount(providerId, credentialId)).toBe(`${providerId}:${credentialId}`);
+    expect(await store.delete(providerId, credentialId)).toBe(true);
   });
 });

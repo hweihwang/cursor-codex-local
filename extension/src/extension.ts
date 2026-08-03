@@ -200,6 +200,7 @@ class KeyFixController {
       if (!proxyIsReady(runtime, Date.now(), PROXY_STALE_MS)) {
         this.endpointState = "unknown";
         this.checkedEndpointUrl = null;
+        if (canRepair) await this.reconcileCursorApiMode(userInitiated);
         return;
       }
       if (!buildsMatch(runtime, BUILD_ID)) {
@@ -251,10 +252,14 @@ class KeyFixController {
     await withFileLock(REPAIR_LOCK_PATH, async () => {
       if (this.stopped) return;
       const [runtime, localMode] = await Promise.all([readJson<ProxyRuntime>(RUNTIME_PATH), readLocalMode()]);
-      if (localMode && !proxyIsReady(runtime, Date.now(), PROXY_STALE_MS)) return;
+      const runtimeReady = localMode && proxyIsReady(runtime, Date.now(), PROXY_STALE_MS);
+      if (runtimeReady && !buildsMatch(runtime, BUILD_ID)) return;
+      const usableRuntime = runtimeReady
+        ? runtime
+        : null;
       const current = await this.readCursorApiState();
-      if (!shouldToggleCursorApiMode(localMode ? runtime : null, current, true)) return;
-      const desired = localMode && cursorEndpointMatches(runtime, current!.openAIBaseUrl);
+      if (!shouldToggleCursorApiMode(usableRuntime, current, true)) return;
+      const desired = cursorEndpointMatches(usableRuntime, current!.openAIBaseUrl);
       await vscode.commands.executeCommand(TOGGLE_COMMAND);
       const deadline = Date.now() + TOGGLE_SETTLE_MS;
       while (Date.now() < deadline) {

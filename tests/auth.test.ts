@@ -22,6 +22,16 @@ async function fixture(accessToken: string): Promise<string> {
 }
 
 describe("Codex auth", () => {
+  test("derives distinct refresh locks from distinct auth paths", () => {
+    const firstPath = "/profiles/personal/auth.json";
+    const secondPath = "/profiles/work/auth.json";
+    const first = new CodexAuth({ path: firstPath }) as unknown as { lockPath: string };
+    const second = new CodexAuth({ path: secondPath }) as unknown as { lockPath: string };
+    expect(first.lockPath).toBe(`${firstPath}.cursor-codex-local.refresh.lock`);
+    expect(second.lockPath).toBe(`${secondPath}.cursor-codex-local.refresh.lock`);
+    expect(first.lockPath).not.toBe(second.lockPath);
+  });
+
   test("repairs over-permissive credential file modes before reading", async () => {
     const path = await fixture(jwt(9999999999));
     await chmod(path, 0o644);

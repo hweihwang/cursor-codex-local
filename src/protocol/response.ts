@@ -684,7 +684,7 @@ function cursorNotificationPatternIsSafe(value: unknown): boolean {
   }
 }
 
-function responseEventError(event: JsonObject): AppError {
+export function responseEventError(event: JsonObject): AppError {
   const response = asObject(event.response);
   const error = asObject(response?.error) ?? asObject(event.error);
   const message = stringValue(error?.message) ?? stringValue(event.message) ?? `upstream ${String(event.type)} event`;
@@ -700,8 +700,8 @@ function responseEventError(event: JsonObject): AppError {
   if (/(context[_ -]?(window|length)|maximum context|max_tokens)/.test(classification)) {
     return new AppError(message, 400, "invalid_request_error", code ?? "context_length_exceeded");
   }
-  if (/(usage[_ -]?limit|quota|rate[_ -]?limit|too many requests)/.test(classification) || status === 429) {
-    return new AppError(message, 429, "rate_limit_error", code ?? "rate_limit_exceeded", retryAfterMs, true);
+  if (/(usage[_ -]?limit|quota|rate[_ -]?limit|too many requests)/.test(classification) || status === 402 || status === 429) {
+    return new AppError(message, status === 402 ? 402 : 429, "rate_limit_error", code ?? "rate_limit_exceeded", retryAfterMs, true);
   }
   if (/(unauthori[sz]ed|authentication|invalid[_ -]?token)/.test(classification) || status === 401 || status === 403) {
     return new AppError(message, status === 403 ? 403 : 401, "authentication_error", code);
@@ -720,12 +720,13 @@ function responseEventError(event: JsonObject): AppError {
 }
 
 function errorRetryAfterMs(error: JsonObject | null): number | null {
+  const maximumDelay = Number.MAX_SAFE_INTEGER - Date.now();
   const milliseconds = numberValue(error?.retry_after_ms);
-  if (milliseconds !== null && milliseconds >= 0) return Math.min(milliseconds, 60_000);
+  if (milliseconds !== null && milliseconds >= 0) return Math.min(milliseconds, maximumDelay);
   const seconds = numberValue(error?.retry_after);
-  if (seconds !== null && seconds >= 0) return Math.min(seconds * 1_000, 60_000);
+  if (seconds !== null && seconds >= 0) return Math.min(seconds * 1_000, maximumDelay);
   const resetsAt = numberValue(error?.resets_at);
-  if (resetsAt !== null) return Math.min(Math.max(0, resetsAt * 1_000 - Date.now()), 60_000);
+  if (resetsAt !== null) return Math.min(Math.max(0, resetsAt * 1_000 - Date.now()), maximumDelay);
   return null;
 }
 

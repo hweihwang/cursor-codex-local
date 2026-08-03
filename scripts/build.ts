@@ -93,7 +93,7 @@ async function buildArtifactsUnlocked(root: string): Promise<void> {
   <Metadata>
     <Identity Language="en-US" Id="cursor-codex-local-helper" Version="${xml(extensionVersion)}" Publisher="cursor-codex-local" />
     <DisplayName>Cursor Codex Local Helper</DisplayName>
-    <Description xml:space="preserve">Keeps Cursor custom OpenAI API mode enabled while cursor-codex-local is healthy.</Description>
+    <Description xml:space="preserve">Keeps Cursor custom OpenAI API mode aligned with ready cursor-codex-local providers.</Description>
     <Tags>cursor,codex,openai</Tags>
     <Categories>Other</Categories>
   </Metadata>

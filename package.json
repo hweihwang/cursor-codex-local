@@ -1,10 +1,10 @@
 {
   "name": "cursor-codex-local",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "packageManager": "bun@1.3.14",
-  "description": "Use a ChatGPT Codex subscription from Cursor's native Agent through a minimal authenticated proxy.",
+  "description": "Route Cursor Agent requests by model alias to Codex subscription, Responses, or Chat Completions providers.",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -19,13 +19,18 @@
   },
   "scripts": {
     "test": "bun test",
+    "test:e2e": "bun test tests/provider-config.test.ts tests/provider-controls.test.ts tests/provider-cli.test.ts tests/provider-registry.test.ts tests/provider-server.test.ts tests/server.test.ts tests/request.test.ts tests/response.test.ts tests/reasoning.test.ts tests/conversation-state.test.ts tests/conversation-identity.test.ts tests/openai-responses.test.ts tests/clinepass.test.ts tests/clinepass-pool.test.ts tests/clinepass-convert.test.ts tests/upstream.test.ts tests/responses-websocket.test.ts tests/runtime.test.ts tests/extension-state.test.ts tests/cursor-api-mode.test.ts tests/tunnel.test.ts tests/commands.test.ts tests/main-lifecycle.test.ts tests/local-app.test.ts tests/activation.test.ts tests/auth.test.ts tests/security.test.ts",
     "test:keychain": "CCL_KEYCHAIN_INTEGRATION=1 bun test tests/security-keychain.integration.test.ts",
-    "test:live": "bun run scripts/live-e2e.ts",
+    "test:macos-e2e": "bun run build && CCL_KEYCHAIN_INTEGRATION=1 bun test tests/security-keychain.integration.test.ts tests/provider-config.test.ts tests/activation.test.ts tests/local-app.test.ts && bun run scripts/macos-e2e.ts",
+    "test:live": "bun run test:live:codex && bun run test:live:providers && bun run test:live:tunnel",
+    "test:live:codex": "bun run scripts/live-e2e.ts",
+    "test:live:providers": "bun run scripts/provider-live-e2e.ts",
+    "test:live:tunnel": "bun run scripts/tunnel-live-e2e.ts",
     "typecheck": "tsc --noEmit",
     "build": "bun run scripts/build.ts",
     "release:check": "bun run scripts/build.ts --source-release-check",
     "activate": "bun run scripts/activate.ts",
-    "check": "bun test && tsc --noEmit && bun run build"
+    "check": "bun test && bun run test:e2e && tsc --noEmit && bun run build"
   },
   "devDependencies": {
     "@types/vscode": "1.90.0",

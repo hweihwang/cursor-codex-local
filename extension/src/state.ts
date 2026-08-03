@@ -14,10 +14,12 @@ export interface ProxyRuntime {
   pid: number;
   port: number;
   lastSeenAt: number;
-  status: "starting" | "ready" | "error";
+  status: "starting" | "ready" | "draining" | "error";
   tunnelUrl: string | null;
   customApiMode: boolean;
   rateLimit?: {
+    providerId?: string;
+    providerType?: "codex_subscription" | "openai_responses" | "openai_chat_completions";
     limitName: string | null;
     primary: {
       usedPercent: number;
@@ -29,6 +31,8 @@ export interface ProxyRuntime {
   telemetry?: {
     lastResponse?: {
       observedAt: number;
+      providerId?: string;
+      providerType?: "codex_subscription" | "openai_responses" | "openai_chat_completions";
       reasoningEffort?: string | null;
       transport: "http" | "websocket" | null;
       httpFallbackReason?: string | null;
@@ -164,7 +168,10 @@ export function responseTelemetrySummary(runtime: ProxyRuntime | null, now: numb
     || response.elapsedMs < 0
   ) return null;
   const transport = response.transport === "websocket" ? "WS" : response.transport === "http" ? "HTTP" : "upstream";
-  const details = [`Last Codex: ${transport}`, `${formatDuration(response.elapsedMs)} total`];
+  const provider = response.providerType === "openai_responses" ? "Responses"
+    : response.providerType === "openai_chat_completions" ? "Chat"
+      : "Codex";
+  const details = [`Last ${provider}: ${transport}`, `${formatDuration(response.elapsedMs)} total`];
   if (typeof response.reasoningEffort === "string" && /^[a-z][a-z0-9_-]{0,31}$/.test(response.reasoningEffort)) {
     details.push(`${response.reasoningEffort} effort`);
   }

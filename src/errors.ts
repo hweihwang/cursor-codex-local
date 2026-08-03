@@ -23,15 +23,16 @@ export function securityHeaders(): Record<string, string> {
 }
 
 export function retryAfterMs(headers: Headers): number | null {
+  const maximumDelay = Number.MAX_SAFE_INTEGER - Date.now();
   const millisecondsValue = headers.get("retry-after-ms");
   const milliseconds = millisecondsValue === null ? Number.NaN : Number(millisecondsValue);
-  if (Number.isFinite(milliseconds) && milliseconds >= 0) return Math.min(milliseconds, Number.MAX_SAFE_INTEGER);
+  if (Number.isFinite(milliseconds) && milliseconds >= 0) return Math.min(milliseconds, maximumDelay);
   const value = headers.get("retry-after");
   if (!value) return null;
   const seconds = Number(value);
-  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1_000, Number.MAX_SAFE_INTEGER);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(seconds * 1_000, maximumDelay);
   const date = Date.parse(value);
-  return Number.isFinite(date) ? Math.min(Math.max(0, date - Date.now()), Number.MAX_SAFE_INTEGER) : null;
+  return Number.isFinite(date) ? Math.min(Math.max(0, date - Date.now()), maximumDelay) : null;
 }
 
 export function errorResponse(error: unknown): Response {

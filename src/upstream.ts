@@ -10,11 +10,19 @@ import {
   type WebSocketFactory,
 } from "./responses-websocket.ts";
 import type { CodexAuth } from "./auth/codex-auth.ts";
-import type { HttpFallbackReason, JsonObject, RateLimitSnapshot, WebSocketContinuation } from "./types.ts";
+import type {
+  HttpFallbackReason,
+  JsonObject,
+  RateLimitSnapshot,
+  UpstreamAttemptOutcome,
+  UpstreamAttemptTelemetry,
+  WebSocketContinuation,
+} from "./types.ts";
 
 export interface UpstreamRequest {
   body: JsonObject;
   promptCacheKey: string;
+  credentialAffinityKey?: string | null;
   installationId: string;
   turnState?: string | null;
   sendResponsesLiteHeader?: boolean;
@@ -23,6 +31,7 @@ export interface UpstreamRequest {
   onTurnState?: (value: string) => void;
   attestation?: string | null;
   onDiagnostics?: (diagnostics: UpstreamDiagnostics) => void;
+  onAttempt?: (attempt: UpstreamAttemptTelemetry) => void;
   onRateLimits?: (snapshot: RateLimitSnapshot) => void;
 }
 
@@ -82,6 +91,9 @@ export class CodexUpstream implements UpstreamTransport {
   }
 
   async start(request: UpstreamRequest): Promise<Response> {
+    const requestStartedAt = performance.now();
+    let attemptNumber = 0;
+    const nextAttempt = () => ++attemptNumber;
     const originalOnRateLimits = request.onRateLimits;
     const scopedRequest: UpstreamRequest = {
       ...request,
@@ -95,16 +107,22 @@ export class CodexUpstream implements UpstreamTransport {
     let body = cacheKey && this.implicitCacheControlsSupported.get(cacheKey) === false && cacheFallback ? cacheFallback : requestedBody;
     let usedCacheFallback = body !== requestedBody;
     let snapshot = await this.auth.freshSnapshot();
-    const websocket = await this.startWebSocket({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
+    const websocket = await this.startWebSocket(
+      { ...scopedRequest, body },
+      snapshot.accessToken,
+      snapshot.accountId,
+      requestStartedAt,
+      nextAttempt,
+    );
     if (websocket.response) {
       return this.success(request, websocket.response, websocket.body, usedCacheFallback || websocket.body !== body);
     }
     const httpFallbackReason = websocket.fallbackReason;
-    let response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
+    let response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId, requestStartedAt, nextAttempt);
     if (response.status === 401) {
       await response.body?.cancel().catch(() => {});
       snapshot = await this.auth.refreshAfterUnauthorized(snapshot.accessToken);
-      response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId);
+      response = await this.dispatchWithRetries({ ...scopedRequest, body }, snapshot.accessToken, snapshot.accountId, requestStartedAt, nextAttempt);
     }
     if (response.ok) {
       if (cacheFallback && cacheKey) this.implicitCacheControlsSupported.set(cacheKey, !usedCacheFallback);
@@ -116,7 +134,7 @@ export class CodexUpstream implements UpstreamTransport {
       const repaired = stripInvalidReasoning(body);
       if (repaired) {
         request.onInvalidReasoning?.(repaired);
-        response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId);
+        response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId, requestStartedAt, nextAttempt);
         body = repaired;
         cacheFallback = implicitCacheFallback(body);
         if (response.ok) {
@@ -127,7 +145,7 @@ export class CodexUpstream implements UpstreamTransport {
       }
     }
     if (response.status === 400 && cacheFallback && !usedCacheFallback) {
-      response = await this.dispatchWithRetries({ ...scopedRequest, body: cacheFallback }, snapshot.accessToken, snapshot.accountId);
+      response = await this.dispatchWithRetries({ ...scopedRequest, body: cacheFallback }, snapshot.accessToken, snapshot.accountId, requestStartedAt, nextAttempt);
       body = cacheFallback;
       usedCacheFallback = true;
       if (response.ok) {
@@ -139,7 +157,7 @@ export class CodexUpstream implements UpstreamTransport {
         const repaired = stripInvalidReasoning(body);
         if (repaired) {
           request.onInvalidReasoning?.(repaired);
-          response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId);
+          response = await this.dispatchWithRetries({ ...scopedRequest, body: repaired }, snapshot.accessToken, snapshot.accountId, requestStartedAt, nextAttempt);
           if (response.ok) {
             if (cacheKey) this.implicitCacheControlsSupported.set(cacheKey, false);
             return this.success(request, response, repaired, usedCacheFallback, httpFallbackReason);
@@ -187,6 +205,8 @@ export class CodexUpstream implements UpstreamTransport {
     request: UpstreamRequest,
     accessToken: string,
     accountId: string,
+    requestStartedAt: number,
+    nextAttempt: () => number,
   ): Promise<
     | { response: Response; body: JsonObject; fallbackReason: null }
     | { response: null; body: JsonObject; fallbackReason: HttpFallbackReason }
@@ -196,34 +216,85 @@ export class CodexUpstream implements UpstreamTransport {
     }
     const body = websocketCandidate(request.body);
     if (!body) return { response: null, body: request.body, fallbackReason: "incompatible_request" };
-    const response = await this.webSocketPool.start({
-      key: `${accountId}\0${String(request.body.model ?? "")}\0${request.promptCacheKey}`,
-      body,
-      headers: this.requestHeaders(request, accessToken, accountId, true),
-      authKey: `${accountId}\0${accessToken}`,
-      turnState: request.turnState,
-      sendResponsesLiteHeader: request.sendResponsesLiteHeader,
-      signal: request.signal,
-      onTurnState: request.onTurnState,
-      ...(request.onRateLimits ? { onRateLimits: request.onRateLimits } : {}),
-    });
+    const attempt = nextAttempt();
+    const attemptStartedAt = performance.now();
+    let response: Response | null;
+    try {
+      response = await this.webSocketPool.start({
+        key: `${accountId}\0${String(request.body.model ?? "")}\0${request.promptCacheKey}`,
+        body,
+        headers: this.requestHeaders(request, accessToken, accountId, true),
+        authKey: `${accountId}\0${accessToken}`,
+        turnState: request.turnState,
+        sendResponsesLiteHeader: request.sendResponsesLiteHeader,
+        signal: request.signal,
+        onTurnState: request.onTurnState,
+        ...(request.onRateLimits ? { onRateLimits: request.onRateLimits } : {}),
+      });
+    } catch (error) {
+      notifyAttempt(request.onAttempt, codexAttempt({
+        attempt,
+        transport: "websocket",
+        requestStartedAt,
+        attemptStartedAt,
+        status: error instanceof AppError ? error.status : null,
+        outcome: request.signal?.aborted ? "aborted" : error instanceof AppError ? codexAttemptOutcome(error.status, error.retryable) : "retryable_error",
+        retryAfterMs: error instanceof AppError ? error.retryAfterMs : null,
+      }));
+      throw error;
+    }
+    notifyAttempt(request.onAttempt, codexAttempt({
+      attempt,
+      transport: "websocket",
+      requestStartedAt,
+      attemptStartedAt,
+      status: response?.status ?? null,
+      outcome: response ? "succeeded" : "fallback",
+      retryAfterMs: null,
+    }));
     return response
       ? { response, body, fallbackReason: null }
       : { response: null, body, fallbackReason: "websocket_unavailable" };
   }
 
-  private async dispatchWithRetries(request: UpstreamRequest, accessToken: string, accountId: string): Promise<Response> {
+  private async dispatchWithRetries(
+    request: UpstreamRequest,
+    accessToken: string,
+    accountId: string,
+    requestStartedAt: number,
+    nextAttempt: () => number,
+  ): Promise<Response> {
     for (let attempt = 0; ; attempt += 1) {
+      const attemptNumber = nextAttempt();
+      const attemptStartedAt = performance.now();
       let response: Response;
       try {
         response = await this.dispatch(request, accessToken, accountId);
       } catch (error) {
+        notifyAttempt(request.onAttempt, codexAttempt({
+          attempt: attemptNumber,
+          transport: "http",
+          requestStartedAt,
+          attemptStartedAt,
+          status: error instanceof AppError ? error.status : null,
+          outcome: request.signal?.aborted ? "aborted" : error instanceof AppError ? codexAttemptOutcome(error.status, error.retryable) : "retryable_error",
+          retryAfterMs: error instanceof AppError ? error.retryAfterMs : null,
+        }));
         if (attempt >= this.maxRetries || request.signal?.aborted || !isRetryableDispatchError(error)) throw error;
         await this.sleepFn(backoffMs(attempt + 1), request.signal);
         continue;
       }
       const rateLimits = parseRateLimitHeaders(response.headers);
       if (rateLimits && request.onRateLimits) notifyObserver(request.onRateLimits, rateLimits);
+      notifyAttempt(request.onAttempt, codexAttempt({
+        attempt: attemptNumber,
+        transport: "http",
+        requestStartedAt,
+        attemptStartedAt,
+        status: response.status,
+        outcome: response.ok ? "succeeded" : codexAttemptOutcome(response.status, isRetryableStatus(response.status)),
+        retryAfterMs: retryAfterMs(response.headers),
+      }));
       if (!isRetryableStatus(response.status) || attempt >= this.maxRetries) return response;
       const delay = retryAfterMs(response.headers) ?? backoffMs(attempt + 1);
       await response.body?.cancel("retrying transient upstream response").catch(() => {});
@@ -529,4 +600,35 @@ function notifyObserver<T>(observer: (value: T) => void, value: T): void {
   } catch {
     // Observability must never change transport behavior.
   }
+}
+
+function codexAttempt(options: {
+  attempt: number;
+  transport: "http" | "websocket";
+  requestStartedAt: number;
+  attemptStartedAt: number;
+  status: number | null;
+  outcome: UpstreamAttemptOutcome;
+  retryAfterMs: number | null;
+}): UpstreamAttemptTelemetry {
+  return {
+    attempt: options.attempt,
+    transport: options.transport,
+    credentialPosition: null,
+    startedMs: Math.max(0, Math.round(options.attemptStartedAt - options.requestStartedAt)),
+    elapsedMs: Math.max(0, Math.round(performance.now() - options.attemptStartedAt)),
+    status: options.status,
+    outcome: options.outcome,
+    retryAfterMs: options.retryAfterMs,
+  };
+}
+
+function codexAttemptOutcome(status: number, retryable: boolean): UpstreamAttemptOutcome {
+  if (status === 401 || status === 403) return "auth_error";
+  if (status === 402 || status === 429) return "quota_error";
+  return retryable ? "retryable_error" : "request_error";
+}
+
+function notifyAttempt(observer: UpstreamRequest["onAttempt"], attempt: UpstreamAttemptTelemetry): void {
+  if (observer) notifyObserver(observer, attempt);
 }

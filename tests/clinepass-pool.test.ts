@@ -6,9 +6,9 @@ import {
   clinePassKeychainServices,
   discoverClinePassKeys,
 } from "../src/clinepass.ts";
-import { Logger } from "../src/log.ts";
-import { createRequestHandler, type ServerDependencies } from "../src/server.ts";
+import { createRequestHandler } from "../src/server.ts";
 import type { JsonObject } from "../src/types.ts";
+import { clineTestServerDependencies } from "./provider-test-helpers.ts";
 
 const KIMI = CLINEPASS_MODELS[0]!;
 
@@ -107,41 +107,8 @@ describe("ClinePassPool", () => {
   });
 });
 
-function dependencies(client: ClinePassClient): ServerDependencies {
-  return {
-    config: {
-      host: "127.0.0.1",
-      port: 0,
-      tunnel: false,
-      defaultModel: "ccl-gpt-5.6-sol-max",
-      defaultReasoningEffort: "max",
-      nativeWebSearch: true,
-      verbose: false,
-    },
-    buildId: "test-build",
-    proxyKey: "secret",
-    installationId: "11111111-1111-4111-8111-111111111111",
-    instanceNonce: "test-instance",
-    models: [{
-      slug: "gpt-5.6-sol",
-      publicId: "ccl-gpt-5.6-sol",
-      displayName: "GPT",
-      defaultReasoningEffort: "low",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-      useResponsesLite: false,
-      supportsParallelToolCalls: true,
-      supportsPriority: true,
-      supportsWebSearch: true,
-      inputModalities: ["text", "image"],
-      supportsImageDetailOriginal: true,
-      supportsReasoningSummary: true,
-      supportVerbosity: true,
-      defaultVerbosity: "low",
-    }],
-    upstream: { start: async () => { throw new Error("Codex upstream must not handle ClinePass models"); } },
-    clinePass: client,
-    logger: new Logger(false),
-  };
+function dependencies(client: ClinePassClient) {
+  return clineTestServerDependencies(client, false);
 }
 
 function request(init: RequestInit = {}, headers: Record<string, string> = {}): Request {
@@ -161,8 +128,15 @@ describe("ClinePass pooling and failover", () => {
       () => okSse(),
     ]);
     const failoverLog: string[] = [];
-    const client = new ClinePassClient({ pool: new ClinePassPool(["key-a", "key-b"]), fetchImpl, onFailover: (m) => failoverLog.push(m) });
-    const handler = createRequestHandler(dependencies(client));
+    const client = new ClinePassClient({
+      pool: new ClinePassPool([
+        { id: "00000000-0000-4000-8000-000000000011", label: "Primary", key: "key-a" },
+        { id: "00000000-0000-4000-8000-000000000012", label: "Secondary", key: "key-b" },
+      ]),
+      fetchImpl,
+      onFailover: (m) => failoverLog.push(m),
+    });
+    const handler = createRequestHandler(await dependencies(client));
 
     const first = await handler(request({ body: KIMI_BODY }, { "x-cursor-thread-id": "thread-1" }));
     expect(first.status).toBe(200);
@@ -171,6 +145,8 @@ describe("ClinePass pooling and failover", () => {
     expect(new Set(calls.map((call) => call.key))).toEqual(new Set(["key-a", "key-b"]));
     const healthy = calls[1]!.key;
     expect(failoverLog.some((message) => message.includes("quota-limited"))).toBe(true);
+    expect(failoverLog.some((message) => message.includes("Primary") || message.includes("Secondary"))).toBe(true);
+    expect(failoverLog.every((message) => !message.includes("key #"))).toBe(true);
 
     // The exhausted key is skipped while cooling, even for a different conversation.
     const second = await handler(request({ body: KIMI_BODY }, { "x-cursor-thread-id": "thread-2" }));
@@ -183,7 +159,7 @@ describe("ClinePass pooling and failover", () => {
   test("sticks one conversation to one key for prefix-cache locality", async () => {
     const { fetchImpl, calls } = fetchQueue([() => okSse()]);
     const client = new ClinePassClient({ pool: new ClinePassPool(["key-a", "key-b", "key-c"]), fetchImpl });
-    const handler = createRequestHandler(dependencies(client));
+    const handler = createRequestHandler(await dependencies(client));
     for (let index = 0; index < 4; index += 1) {
       const response = await handler(request({ body: KIMI_BODY }, { "x-cursor-thread-id": "thread-sticky" }));
       expect(response.status).toBe(200);
@@ -192,13 +168,32 @@ describe("ClinePass pooling and failover", () => {
     expect(new Set(calls.map((call) => call.key)).size).toBe(1);
   });
 
+  test("round-robins anonymous HTTP requests instead of pinning the model to one key", async () => {
+    const { fetchImpl, calls } = fetchQueue([() => okJson()]);
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
+      pool: new ClinePassPool(["key-a", "key-b"]),
+      fetchImpl,
+    })));
+    const body = JSON.stringify({ model: "ccl-kimi-k3", messages: [{ role: "user", content: "hi" }] });
+    for (let index = 0; index < 4; index += 1) {
+      const response = await handler(request({ body }));
+      expect(response.status).toBe(200);
+      await response.json();
+    }
+    expect(calls.map((call) => call.key)).toEqual(["key-a", "key-b", "key-a", "key-b"]);
+  });
+
   test("removes an auth-rejected key from the pool", async () => {
     const { fetchImpl, calls } = fetchQueue([
       () => errorResponse(401, "invalid key"),
       () => okSse(),
     ]);
-    const client = new ClinePassClient({ pool: new ClinePassPool(["key-a", "key-b"]), fetchImpl });
-    const handler = createRequestHandler(dependencies(client));
+    const client = new ClinePassClient({
+      pool: new ClinePassPool(["key-a", "key-b"]),
+      fetchImpl,
+      onFailover: () => { throw new Error("observer failed"); },
+    });
+    const handler = createRequestHandler(await dependencies(client));
     const first = await handler(request({ body: KIMI_BODY }));
     expect(first.status).toBe(200);
     await first.text();
@@ -212,7 +207,7 @@ describe("ClinePass pooling and failover", () => {
   test("does not fail over on a request-shape 400", async () => {
     const { fetchImpl, calls } = fetchQueue([() => errorResponse(400, "bad request")]);
     const client = new ClinePassClient({ pool: new ClinePassPool(["key-a", "key-b"]), fetchImpl });
-    const handler = createRequestHandler(dependencies(client));
+    const handler = createRequestHandler(await dependencies(client));
     const response = await handler(request({ body: KIMI_BODY }));
     expect(response.status).toBe(400);
     expect(calls).toHaveLength(1);
@@ -222,7 +217,7 @@ describe("ClinePass pooling and failover", () => {
     const { fetchImpl, calls } = fetchQueue([() => errorResponse(429, "quota exhausted", { "retry-after": "3600" })]);
     const pool = new ClinePassPool(["key-a"]);
     const client = new ClinePassClient({ pool, fetchImpl });
-    const handler = createRequestHandler(dependencies(client));
+    const handler = createRequestHandler(await dependencies(client));
     const first = await handler(request({ body: KIMI_BODY }));
     expect(first.status).toBe(429);
     await first.text();
@@ -238,7 +233,7 @@ describe("ClinePass pooling and failover", () => {
 
   test("returns synthesized 429 on the request that exhausts every key", async () => {
     const { fetchImpl, calls } = fetchQueue([() => errorResponse(429, "quota exhausted", { "retry-after": "30" })]);
-    const handler = createRequestHandler(dependencies(new ClinePassClient({
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
       pool: new ClinePassPool(["key-a", "key-b"]),
       fetchImpl,
     })));
@@ -255,7 +250,7 @@ describe("ClinePass pooling and failover", () => {
       () => okSse(),
     ]);
     const client = new ClinePassClient({ pool: new ClinePassPool(["key-a", "key-b"]), fetchImpl });
-    const handler = createRequestHandler(dependencies(client));
+    const handler = createRequestHandler(await dependencies(client));
     const response = await handler(request({ body: KIMI_BODY }));
     expect(response.status).toBe(200);
     await response.text();
@@ -267,7 +262,7 @@ describe("ClinePass pooling and failover", () => {
       () => { throw new TypeError("network disconnected"); },
       () => okSse(),
     ]);
-    const handler = createRequestHandler(dependencies(new ClinePassClient({
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
       pool: new ClinePassPool(["key-a", "key-b"]),
       fetchImpl,
     })));
@@ -287,7 +282,7 @@ describe("ClinePass pooling and failover", () => {
         signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
       });
     }) as typeof fetch;
-    const handler = createRequestHandler(dependencies(new ClinePassClient({
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
       pool: new ClinePassPool(["key-a", "key-b"]),
       fetchImpl,
       headersTimeoutMs: 20,
@@ -308,7 +303,7 @@ describe("ClinePass pooling and failover", () => {
   ] as const) {
     test(`fails over on ${name} before the first event`, async () => {
       const { fetchImpl, calls } = fetchQueue([failedResponse, () => okSse()]);
-      const handler = createRequestHandler(dependencies(new ClinePassClient({
+      const handler = createRequestHandler(await dependencies(new ClinePassClient({
         pool: new ClinePassPool(["key-a", "key-b"]),
         fetchImpl,
       })));
@@ -325,7 +320,23 @@ describe("ClinePass pooling and failover", () => {
       () => new Response(metadata, { headers: { "content-type": "text/event-stream" } }),
       () => okSse(),
     ]);
-    const handler = createRequestHandler(dependencies(new ClinePassClient({
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
+      pool: new ClinePassPool(["key-a", "key-b"]),
+      fetchImpl,
+    })));
+    const response = await handler(request({ body: KIMI_BODY }));
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('"content":"ok"');
+    expect(calls).toHaveLength(2);
+  });
+
+  test("fails over on an outputless terminal stream before exposure", async () => {
+    const outputless = `data: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`;
+    const { fetchImpl, calls } = fetchQueue([
+      () => new Response(outputless, { headers: { "content-type": "text/event-stream" } }),
+      () => okSse(),
+    ]);
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
       pool: new ClinePassPool(["key-a", "key-b"]),
       fetchImpl,
     })));
@@ -337,11 +348,15 @@ describe("ClinePass pooling and failover", () => {
 
   for (const [name, failedResponse] of [
     ["invalid JSON", () => new Response("not-json")],
+    ["semantically invalid JSON", () => Response.json({})],
+    ["null content without another output", () => Response.json({ choices: [{ message: { content: null } }] })],
+    ["empty tool calls", () => Response.json({ choices: [{ message: { content: null, tool_calls: [] } }] })],
+    ["malformed tool calls", () => Response.json({ choices: [{ message: { content: null, tool_calls: [{}] } }] })],
     ["oversized JSON", () => Response.json({ padding: "x".repeat(4 * 1024 * 1024) })],
   ] as const) {
     test(`fails over on ${name} non-stream responses`, async () => {
       const { fetchImpl, calls } = fetchQueue([failedResponse, () => okJson()]);
-      const handler = createRequestHandler(dependencies(new ClinePassClient({
+      const handler = createRequestHandler(await dependencies(new ClinePassClient({
         pool: new ClinePassPool(["key-a", "key-b"]),
         fetchImpl,
       })));
@@ -353,6 +368,36 @@ describe("ClinePass pooling and failover", () => {
       expect(calls).toHaveLength(2);
     });
   }
+
+  test("accepts null content when a valid tool call is present", async () => {
+    const { fetchImpl, calls } = fetchQueue([() => Response.json({
+      model: "cline-pass/kimi-k3",
+      choices: [{
+        index: 0,
+        message: {
+          role: "assistant",
+          content: null,
+          tool_calls: [{ id: "call_1", type: "function", function: { name: "lookup", arguments: "{}" } }],
+        },
+        finish_reason: "tool_calls",
+      }],
+    })]);
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
+      pool: new ClinePassPool(["key-a"]),
+      fetchImpl,
+    })));
+    const response = await handler(request({
+      body: JSON.stringify({
+        model: "ccl-kimi-k3",
+        messages: [{ role: "user", content: "hi" }],
+        tools: [{ type: "function", function: { name: "lookup", parameters: { type: "object" } } }],
+      }),
+    }));
+    expect(response.status).toBe(200);
+    const completion = await response.json() as JsonObject;
+    expect(((completion.choices as JsonObject[])[0]!.message as JsonObject).tool_calls).toHaveLength(1);
+    expect(calls).toHaveLength(1);
+  });
 
   test("times out a trickled non-stream body without extending the deadline", async () => {
     let timer: ReturnType<typeof setInterval> | undefined;
@@ -367,7 +412,7 @@ describe("ClinePass pooling and failover", () => {
       },
     }));
     const { fetchImpl, calls } = fetchQueue([trickle, () => okJson()]);
-    const handler = createRequestHandler(dependencies(new ClinePassClient({
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
       pool: new ClinePassPool(["key-a", "key-b"]),
       fetchImpl,
       firstEventTimeoutMs: 25,
@@ -388,7 +433,7 @@ describe("ClinePass pooling and failover", () => {
       { headers: { "content-type": "text/event-stream" } },
     );
     const { fetchImpl, calls } = fetchQueue([visibleThenMalformed, () => okSse()]);
-    const handler = createRequestHandler(dependencies(new ClinePassClient({
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({
       pool: new ClinePassPool(["key-a", "key-b"]),
       fetchImpl,
     })));
@@ -411,7 +456,7 @@ describe("ClinePass pooling and failover", () => {
       },
     });
     const { fetchImpl } = fetchQueue([() => new Response(body, { status: 429, headers: { "retry-after": "5" } })]);
-    const handler = createRequestHandler(dependencies(new ClinePassClient({ apiKey: "key-a", fetchImpl })));
+    const handler = createRequestHandler(await dependencies(new ClinePassClient({ apiKey: "key-a", fetchImpl })));
     const response = await handler(request({ body: KIMI_BODY }));
     expect(response.status).toBe(429);
     expect((await response.json() as any).error.message).toContain("cooling down");

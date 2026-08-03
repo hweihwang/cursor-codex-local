@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { BuildManifest } from "../src/build-id.ts";
+import { LAUNCHD_EXIT_TIMEOUT_SECONDS, LAUNCHD_REMOVAL_TIMEOUT_MS } from "../src/constants.ts";
 
 export type RunCommand = (command: string[]) => Promise<void>;
 export type RunResult = (command: string[]) => Promise<number>;
@@ -23,8 +24,10 @@ export interface InstallLaunchAgentOptions {
 }
 
 export function persistentRunArguments(args: string[]): string[] {
-  const flags = new Set(["--no-tunnel", "--no-web-search", "--verbose"]);
-  const valued = new Set(["--port", "--tunnel-id", "--tunnel-url", "--model", "--effort"]);
+  const flags = new Set(["--no-tunnel", "--verbose"]);
+  const valued = new Set(["--port", "--tunnel-id", "--tunnel-url"]);
+  const removedFlags = new Set(["--no-web-search"]);
+  const removedValued = new Set(["--model", "--effort"]);
   const output: string[] = [];
   const seen = new Set<string>();
   for (let index = 0; index < args.length; index += 1) {
@@ -35,13 +38,14 @@ export function persistentRunArguments(args: string[]): string[] {
       output.push(argument);
       continue;
     }
-    if (valued.has(argument)) {
+    if (removedFlags.has(argument)) continue;
+    if (valued.has(argument) || removedValued.has(argument)) {
       const value = args[index + 1];
       if (!value || value.startsWith("--")) throw new Error(`${argument} requires a value`);
       if (argument === "--port" && (!/^\d+$/.test(value) || Number(value) > 65535)) {
         throw new Error("--port must use integer syntax between 0 and 65535");
       }
-      output.push(argument, value);
+      if (valued.has(argument)) output.push(argument, value);
       index += 1;
       continue;
     }
@@ -181,7 +185,7 @@ export async function installLaunchAgent(
     await options.runResult(["/bin/launchctl", "bootout", service]).catch((error) => errors.push(error));
     await waitForLaunchServiceRemoval(
       service,
-      options.removalTimeoutMs ?? 10_000,
+      options.removalTimeoutMs ?? LAUNCHD_REMOVAL_TIMEOUT_MS,
       options.runResult,
       sleep,
     ).catch((error) => errors.push(error));
@@ -201,7 +205,7 @@ export async function installLaunchAgent(
     await options.runResult(["/bin/launchctl", "bootout", service]);
     await waitForLaunchServiceRemoval(
       service,
-      options.removalTimeoutMs ?? 10_000,
+      options.removalTimeoutMs ?? LAUNCHD_REMOVAL_TIMEOUT_MS,
       options.runResult,
       sleep,
     );
@@ -247,6 +251,8 @@ ${args.map((argument) => `    <string>${xml(argument)}</string>`).join("\n")}
   <string>Background</string>
   <key>ThrottleInterval</key>
   <integer>5</integer>
+  <key>ExitTimeOut</key>
+  <integer>${LAUNCHD_EXIT_TIMEOUT_SECONDS}</integer>
   <key>StandardOutPath</key>
   <string>${xml(join(appDir, "proxy.log"))}</string>
   <key>StandardErrorPath</key>

@@ -1,4 +1,4 @@
-import { access, lstat, mkdir, readlink, rm, symlink } from "node:fs/promises";
+import { access, lstat, mkdir, readdir, readlink, rm, symlink } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { homedir } from "node:os";
@@ -6,21 +6,25 @@ import {
   APP_DIR,
   APP_NAME,
   CLI_SYMLINK_PATH,
-  CODEX_MODELS_CACHE_PATH,
+  CONFIG_PATH,
   CURSOR_HELPER_EXTENSION_ID,
-  HEARTBEAT_STALE_MS,
   HELPER_STATE_PATH,
   LAUNCH_AGENT_LABEL,
   LAUNCH_AGENT_PATH,
+  DIRECT_PROCESS_STOP_TIMEOUT_MS,
+  LAUNCHD_REMOVAL_TIMEOUT_MS,
+  INSTALLATION_ID_PATH,
+  LIFECYCLE_LOCK_PATH,
 } from "./constants.ts";
-import { CodexAuth } from "./auth/codex-auth.ts";
-import { CLINEPASS_MODELS, discoverClinePassKeys } from "./clinepass.ts";
+import { clinePassKeychainServices } from "./clinepass.ts";
 import { reconcileCursorApiMode } from "./cursor-api-mode.ts";
 import { ensurePrivateDir, removeIfExists } from "./fs.ts";
 import { installationId } from "./installation.ts";
-import { loadModels, MAX_MODEL_PUBLIC_ID, modelVariants } from "./models.ts";
-import { readRuntimeState, writeCustomApiMode } from "./runtime.ts";
-import { ProxyKeyStore } from "./security/keychain.ts";
+import { acquireProcessLock } from "./process-lock.ts";
+import { ProviderConfigStore, type ProvidersConfig } from "./provider-config.ts";
+import { ProviderRegistry } from "./provider-registry.ts";
+import { readRuntimeState, runtimeIsFreshState, runtimeProviderSummaries, writeCustomApiMode } from "./runtime.ts";
+import { ProviderCredentialStore, ProxyKeyStore } from "./security/keychain.ts";
 
 export interface SetupOptions {
   tunnel?: boolean;
@@ -31,6 +35,15 @@ export interface SetupOptions {
 export interface SetupResult {
   key: string;
   installationId: string;
+}
+
+export interface DirectProcessStopOptions {
+  timeoutMs?: number;
+  verificationTimeoutMs?: number;
+  pollIntervalMs?: number;
+  kill?: (pid: number, signal: NodeJS.Signals | 0) => void;
+  isAlive?: (pid: number) => boolean;
+  sleep?: (milliseconds: number) => Promise<void>;
 }
 
 async function executable(path: string): Promise<boolean> {
@@ -61,12 +74,12 @@ export async function findCloudflared(): Promise<string | null> {
 export async function runSetup(options: SetupOptions = {}): Promise<SetupResult> {
   if (process.platform !== "darwin") throw new Error("cursor-codex-local currently supports macOS only");
   await ensurePrivateDir(APP_DIR);
-  const [snapshot, models] = await Promise.all([new CodexAuth().snapshot(), loadModels()]);
-  if (!modelVariants(models)[0]) {
-    throw new Error(
-      `${MAX_MODEL_PUBLIC_ID} is unavailable in ${CODEX_MODELS_CACHE_PATH}. Open or update Codex to refresh the model cache, then retry setup.`,
-    );
-  }
+  const providerConfig = await new ProviderConfigStore().readOrMigrate({
+    readLegacyClinePassCredential: async (slot) => {
+      const service = clinePassKeychainServices()[slot - 1];
+      return service ? new ProxyKeyStore({ service }).get() : null;
+    },
+  });
   const tunnel = options.tunnel !== false;
   const cloudflared = tunnel ? await findCloudflared() : null;
   if (tunnel && !cloudflared) throw new Error("cloudflared was not found; install it with `brew install cloudflared`, or run setup with `--no-tunnel`");
@@ -86,7 +99,7 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   const command = link.status === "installed" || link.status === "existing" ? APP_NAME : cliPath;
   process.stdout.write(
     `Setup complete.\n` +
-    `Codex account: ${mask(snapshot.accountId)}\n` +
+    `Providers configured: ${providerConfig.providers.length}\n` +
     `Proxy key: ${key.created ? "created" : "already present"} in macOS Keychain\n` +
     `cloudflared: ${tunnel ? cloudflared : "not required (--no-tunnel)"}\n` +
     (link.status === "collision" ? `CLI link: ${CLI_SYMLINK_PATH} already belongs to another program\n` : "") +
@@ -106,43 +119,71 @@ export async function copyProxyKey(): Promise<void> {
   process.stdout.write("Proxy key copied to the clipboard; it will be cleared in 30 seconds if unchanged.\n");
 }
 
-export async function rotateProxyKey(): Promise<void> {
-  await new ProxyKeyStore().rotate();
-  const restarted = await restartProxy();
-  const status = restarted === "restarted" ? " The managed proxy was restarted."
-    : restarted === "stopped" ? " A manually started proxy was stopped; start it again to use the new key."
-    : "";
-  process.stdout.write(`Proxy key rotated in macOS Keychain.${status} Copy it with \`${cliInvocation()} key copy\`.\n`);
+export async function rotateProxyKey(): Promise<"restarted" | "stopped" | "not-running"> {
+  return withLifecycleLock(async () => {
+    await new ProxyKeyStore().rotate();
+    const restarted = await restartProxy();
+    const status = restarted === "restarted" ? " The managed proxy was restarted."
+      : restarted === "stopped" ? " A manually started proxy was stopped; start it again to use the new key."
+      : "";
+    process.stdout.write(`Proxy key rotated in macOS Keychain.${status} Copy it with \`${cliInvocation()} key copy\`.\n`);
+    return restarted;
+  });
 }
 
-export async function revokeProxyKey(): Promise<void> {
-  await stopManagedProxy(true);
-  const deleted = await new ProxyKeyStore().delete();
-  await writeCustomApiMode(false);
-  await removeIfExists(HELPER_STATE_PATH);
-  await reconcileCursorApiMode(null).catch(() => {});
-  process.stdout.write(deleted ? "Proxy key revoked and the managed proxy stopped.\n" : "Proxy key was already absent; the managed proxy is stopped.\n");
+export async function revokeProxyKey(): Promise<boolean> {
+  return withLifecycleLock(async () => {
+    await stopManagedProxy(true);
+    const deleted = await new ProxyKeyStore().delete();
+    await writeCustomApiMode(false);
+    await removeIfExists(HELPER_STATE_PATH);
+    await reconcileCursorApiMode(null).catch(() => {});
+    process.stdout.write(deleted ? "Proxy key revoked and the managed proxy stopped.\n" : "Proxy key was already absent; the managed proxy is stopped.\n");
+    return deleted;
+  });
 }
 
-export async function printModels(): Promise<void> {
-  for (const variant of modelVariants(await loadModels())) {
-    process.stdout.write(`${variant.publicId}\t${variant.displayName}\n`);
-  }
-  if ((await discoverClinePassKeys((service) => new ProxyKeyStore({ service }).get())).length > 0) {
-    for (const model of CLINEPASS_MODELS) {
-      process.stdout.write(`${model.publicId}\t${model.displayName}\n`);
+export async function printModels(json = false): Promise<void> {
+  const config = await withLifecycleLock(() => new ProviderConfigStore().readOrMigrate({
+    readLegacyClinePassCredential: async (slot) => {
+      const service = clinePassKeychainServices()[slot - 1];
+      return service ? new ProxyKeyStore({ service }).get() : null;
+    },
+  }));
+  const runtime = await readRuntimeState().catch(() => null);
+  const liveSummaries = runtimeProviderSummaries(config, runtime);
+  const registry = liveSummaries ? null : await ProviderRegistry.create(config);
+  try {
+    const readiness = new Map((liveSummaries ?? registry!.summaries()).map((provider) => [provider.id, provider.ready]));
+    const models = config.providers.flatMap((provider) => provider.models.map((model) => ({
+      alias: model.alias,
+      providerId: provider.id,
+      providerName: provider.name,
+      providerType: provider.type,
+      upstreamModel: model.upstreamModel,
+      ready: readiness.get(provider.id) === true,
+      default: config.defaultModel === model.alias,
+    })));
+    if (json) process.stdout.write(`${JSON.stringify({ models })}\n`);
+    else for (const model of models) {
+      process.stdout.write(`${model.alias}\t${model.providerName}\t${model.providerType}\t${model.upstreamModel}\t${model.ready ? "ready" : "unready"}${model.default ? "\tdefault" : ""}\n`);
     }
+  } finally {
+    registry?.close();
   }
 }
 
 export async function setMode(mode: "local" | "builtins"): Promise<void> {
-  await writeCustomApiMode(mode === "local");
-  process.stdout.write(mode === "local" ? "Cursor custom API mode enabled.\n" : "Cursor built-in model mode enabled.\n");
+  await withLifecycleLock(async () => {
+    await writeCustomApiMode(mode === "local");
+    process.stdout.write(mode === "local" ? "Cursor custom API mode enabled.\n" : "Cursor built-in model mode enabled.\n");
+  });
 }
 
-export async function runUninstall(): Promise<void> {
+export async function runUninstall(keepConfig = false): Promise<void> {
   if (process.platform !== "darwin") throw new Error("cursor-codex-local currently supports macOS only");
   const errors: string[] = [];
+  let preserveConfigForCredentialCleanup = keepConfig;
   await writeCustomApiMode(false).catch((error) => errors.push(errorMessage(error)));
   await stopManagedProxy(true);
   await removeIfExists(HELPER_STATE_PATH).catch((error) => errors.push(errorMessage(error)));
@@ -150,11 +191,73 @@ export async function runUninstall(): Promise<void> {
   await uninstallCursorHelper().catch((error) => errors.push(errorMessage(error)));
   await removeIfExists(HELPER_STATE_PATH).catch((error) => errors.push(errorMessage(error)));
   await reconcileCursorApiMode(null).catch((error) => errors.push(`could not confirm Cursor built-in mode: ${errorMessage(error)}`));
+  if (!keepConfig) {
+    const providerConfig = await new ProviderConfigStore().read().catch((error) => {
+      errors.push(`could not read provider config for credential cleanup: ${errorMessage(error)}`);
+      preserveConfigForCredentialCleanup = true;
+      return null;
+    });
+    if (providerConfig) {
+      const credentialStore = new ProviderCredentialStore();
+      await deleteProjectCredentialsTransactionally(
+        providerConfig,
+        credentialStore,
+        () => removeIfExists(CONFIG_PATH),
+      ).catch((error) => {
+        preserveConfigForCredentialCleanup = true;
+        errors.push(errorMessage(error));
+      });
+    }
+  }
   await new ProxyKeyStore().delete().catch((error) => errors.push(errorMessage(error)));
   await removeInstalledCliSymlink().catch((error) => errors.push(errorMessage(error)));
-  await rm(APP_DIR, { recursive: true, force: true }).catch((error) => errors.push(errorMessage(error)));
+  if (preserveConfigForCredentialCleanup) await removeAppContentsExcept([CONFIG_PATH, INSTALLATION_ID_PATH]).catch((error) => errors.push(errorMessage(error)));
+  else await rm(APP_DIR, { recursive: true, force: true }).catch((error) => errors.push(errorMessage(error)));
   if (errors.length > 0) throw new Error(`uninstall completed with errors: ${errors.join("; ")}`);
-  process.stdout.write("Uninstalled cursor-codex-local, restored Cursor built-in mode, and removed the proxy key.\n");
+  process.stdout.write(keepConfig
+    ? "Uninstalled cursor-codex-local while preserving provider config, installation identity, and project provider credentials.\n"
+    : "Uninstalled cursor-codex-local, restored Cursor built-in mode, and removed project-owned credentials.\n");
+}
+
+export function projectCredentialReferences(config: ProvidersConfig): Array<{ providerId: string; credentialId: string }> {
+  return config.providers.flatMap((provider) => provider.type === "codex_subscription"
+    ? []
+    : provider.credentials.flatMap((credential) => credential.source === "project_keychain"
+      ? [{ providerId: provider.id, credentialId: credential.id }]
+      : []));
+}
+
+export async function deleteProjectCredentialsTransactionally(
+  config: ProvidersConfig,
+  credentialStore: Pick<ProviderCredentialStore, "get" | "set" | "delete">,
+  commit: () => Promise<void> = async () => {},
+): Promise<void> {
+  const credentials: Array<{ providerId: string; credentialId: string; secret: string | null }> = [];
+  for (const reference of projectCredentialReferences(config)) {
+    credentials.push({
+      ...reference,
+      secret: await credentialStore.get(reference.providerId, reference.credentialId),
+    });
+  }
+  try {
+    for (const credential of credentials) {
+      if (credential.secret === null) continue;
+      const removed = await credentialStore.delete(credential.providerId, credential.credentialId);
+      if (!removed) throw new Error(`credential ${credential.credentialId} could not be deleted`);
+    }
+    await commit();
+  } catch (error) {
+    const rollbackErrors: string[] = [];
+    for (const credential of credentials) {
+      if (credential.secret === null) continue;
+      await credentialStore.set(credential.providerId, credential.credentialId, credential.secret)
+        .catch((rollbackError) => rollbackErrors.push(errorMessage(rollbackError)));
+    }
+    if (rollbackErrors.length > 0) {
+      throw new Error(`${errorMessage(error)}; Keychain rollback failed: ${rollbackErrors.join("; ")}`, { cause: error });
+    }
+    throw error;
+  }
 }
 
 export async function installCliSymlink(
@@ -214,7 +317,7 @@ async function stopManagedProxy(removePlist: boolean): Promise<void> {
   const service = `gui/${uid}/${LAUNCH_AGENT_LABEL}`;
   const bootout = Bun.spawn(["/bin/launchctl", "bootout", service], { stdout: "ignore", stderr: "ignore" });
   await bootout.exited;
-  const deadline = Date.now() + 10_000;
+  const deadline = Date.now() + LAUNCHD_REMOVAL_TIMEOUT_MS;
   while (Date.now() < deadline) {
     const print = Bun.spawn(["/bin/launchctl", "print", service], { stdout: "ignore", stderr: "ignore" });
     if (await print.exited !== 0) break;
@@ -223,16 +326,13 @@ async function stopManagedProxy(removePlist: boolean): Promise<void> {
   const stillLoaded = Bun.spawn(["/bin/launchctl", "print", service], { stdout: "ignore", stderr: "ignore" });
   if (await stillLoaded.exited === 0) throw new Error(`timed out removing launchd service ${service}`);
   const runtime = await readRuntimeState();
-  if (runtime && runtimeIsFresh(runtime.lastSeenAt)) {
-    try { process.kill(runtime.pid, "SIGTERM"); } catch {}
-    const stopDeadline = Date.now() + 5_000;
-    while (processAlive(runtime.pid) && Date.now() < stopDeadline) await Bun.sleep(50);
-    if (processAlive(runtime.pid)) throw new Error(`proxy process ${runtime.pid} did not stop`);
+  if (runtimeIsFreshState(runtime)) {
+    await stopDirectProcess(runtime.pid);
   }
   if (removePlist) await rm(LAUNCH_AGENT_PATH, { force: true });
 }
 
-async function restartProxy(): Promise<"restarted" | "stopped" | "not-running"> {
+export async function restartProxy(): Promise<"restarted" | "stopped" | "not-running"> {
   const uid = process.getuid?.();
   if (uid === undefined) throw new Error("a per-user launchd domain is required");
   const child = Bun.spawn(
@@ -241,9 +341,40 @@ async function restartProxy(): Promise<"restarted" | "stopped" | "not-running"> 
   );
   if (await child.exited === 0) return "restarted";
   const runtime = await readRuntimeState();
-  if (!runtime || !runtimeIsFresh(runtime.lastSeenAt)) return "not-running";
-  try { process.kill(runtime.pid, "SIGTERM"); } catch {}
+  if (!runtimeIsFreshState(runtime)) return "not-running";
+  await stopDirectProcess(runtime.pid);
   return "stopped";
+}
+
+export async function stopDirectProcess(pid: number, options: DirectProcessStopOptions = {}): Promise<void> {
+  if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`invalid proxy process id: ${pid}`);
+  if (pid === process.pid && options.kill === undefined) throw new Error("refusing to stop the current control process");
+  const kill = options.kill ?? ((target: number, signal: NodeJS.Signals | 0) => process.kill(target, signal));
+  const isAlive = options.isAlive ?? processAlive;
+  const sleep = options.sleep ?? Bun.sleep;
+  if (!isAlive(pid)) return;
+  try {
+    kill(pid, "SIGTERM");
+  } catch (error) {
+    if (isAlive(pid)) throw new Error(`could not send SIGTERM to proxy process ${pid}: ${errorMessage(error)}`, { cause: error });
+    return;
+  }
+  const timeoutMs = Math.max(0, options.timeoutMs ?? DIRECT_PROCESS_STOP_TIMEOUT_MS);
+  const pollIntervalMs = Math.max(1, options.pollIntervalMs ?? 50);
+  const stopDeadline = Date.now() + timeoutMs;
+  while (isAlive(pid) && Date.now() < stopDeadline) await sleep(Math.min(pollIntervalMs, Math.max(1, stopDeadline - Date.now())));
+  if (!isAlive(pid)) return;
+  try {
+    kill(pid, "SIGKILL");
+  } catch (error) {
+    if (isAlive(pid)) throw new Error(`could not send SIGKILL to proxy process ${pid}: ${errorMessage(error)}`, { cause: error });
+    return;
+  }
+  const verificationDeadline = Date.now() + Math.max(0, options.verificationTimeoutMs ?? 2_000);
+  while (isAlive(pid) && Date.now() < verificationDeadline) {
+    await sleep(Math.min(25, Math.max(1, verificationDeadline - Date.now())));
+  }
+  if (isAlive(pid)) throw new Error(`proxy process ${pid} did not stop after SIGKILL`);
 }
 
 function expireClipboard(secret: string): void {
@@ -265,13 +396,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function cliInvocation(): string {
-  return basename(process.execPath) === APP_NAME ? process.execPath : "bun run src/main.ts";
+async function withLifecycleLock<T>(action: () => Promise<T>): Promise<T> {
+  const release = await acquireProcessLock(LIFECYCLE_LOCK_PATH);
+  try {
+    return await action();
+  } finally {
+    await release();
+  }
 }
 
-function runtimeIsFresh(lastSeenAt: number): boolean {
-  const age = Date.now() - lastSeenAt;
-  return age >= -HEARTBEAT_STALE_MS && age <= HEARTBEAT_STALE_MS;
+function cliInvocation(): string {
+  return basename(process.execPath) === APP_NAME ? process.execPath : "bun run src/main.ts";
 }
 
 function processAlive(pid: number): boolean {
@@ -280,5 +415,20 @@ function processAlive(pid: number): boolean {
     return true;
   } catch {
     return false;
+  }
+}
+
+async function removeAppContentsExcept(paths: readonly string[]): Promise<void> {
+  const keep = new Set(paths.map((path) => resolve(path)));
+  let entries: string[];
+  try {
+    entries = await readdir(APP_DIR);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    throw error;
+  }
+  for (const entry of entries) {
+    const path = join(APP_DIR, entry);
+    if (!keep.has(resolve(path))) await rm(path, { recursive: true, force: true });
   }
 }

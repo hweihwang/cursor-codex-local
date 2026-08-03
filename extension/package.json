@@ -1,8 +1,8 @@
 {
   "name": "cursor-codex-local-helper",
   "displayName": "Cursor Codex Local Helper",
-  "description": "Keeps Cursor custom OpenAI API mode enabled while cursor-codex-local is healthy.",
-  "version": "0.1.2",
+  "description": "Keeps Cursor custom OpenAI API mode aligned with ready cursor-codex-local providers.",
+  "version": "0.2.0",
   "private": true,
   "publisher": "cursor-codex-local",
   "license": "MIT",

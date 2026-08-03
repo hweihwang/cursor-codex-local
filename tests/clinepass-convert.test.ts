@@ -60,6 +60,17 @@ function responsesRequest(): JsonObject {
 }
 
 describe("toChatCompletionsRequest", () => {
+  test("standard Chat profile omits Kimi effort mapping and reasoning placeholders", () => {
+    const conversion = toChatCompletionsRequest({
+      reasoning: { effort: "max" },
+      messages: [{ role: "assistant", content: null, tool_calls: [{
+        id: "call_1", type: "function", function: { name: "tool", arguments: "{}" },
+      }] }],
+    }, "standard");
+    expect(conversion.body.reasoning_effort).toBeUndefined();
+    expect((conversion.body.messages as JsonObject[])[0]!.reasoning_content).toBeUndefined();
+  });
+
   test("down-converts Responses-shaped bodies to a strict Chat body", () => {
     const { body } = toChatCompletionsRequest(responsesRequest());
     expect(body.store).toBeUndefined();
@@ -498,6 +509,10 @@ describe("mapChatCompletionResponse", () => {
     };
     const mapped = mapChatCompletionResponse(completion, {
       ...MAPPER_OPTIONS,
+      reverseToolNames: new Map([
+        ["ApplyPatch", "mcp__patch__apply"],
+        ["read_file", "mcp__files__read"],
+      ]),
       customToolNames: new Set(["ApplyPatch"]),
     });
     expect(mapped.model).toBe("ccl-kimi-k3");
@@ -505,13 +520,15 @@ describe("mapChatCompletionResponse", () => {
     expect(message.reasoning).toBeUndefined();
     expect(message.reasoning_content).toBe("chain");
     const calls = message.tool_calls as JsonObject[];
+    expect((calls[0]!.function as JsonObject).name).toBe("mcp__patch__apply");
+    expect((calls[1]!.function as JsonObject).name).toBe("mcp__files__read");
     expect((calls[0]!.function as JsonObject).arguments).toBe("*** patch");
     expect((calls[1]!.function as JsonObject).arguments).toBe("{\"path\":\"a\"}");
     expect(message.response_items).toEqual([
       { type: "reasoning", summary: [{ type: "summary_text", text: "chain" }] },
       { type: "message", role: "assistant", content: [{ type: "output_text", text: "done" }] },
-      { type: "custom_tool_call", call_id: "c1", name: "ApplyPatch", input: "*** patch" },
-      { type: "function_call", call_id: "c2", name: "read_file", arguments: "{\"path\":\"a\"}" },
+      { type: "custom_tool_call", call_id: "c1", name: "mcp__patch__apply", input: "*** patch" },
+      { type: "function_call", call_id: "c2", name: "mcp__files__read", arguments: "{\"path\":\"a\"}" },
     ]);
   });
 });

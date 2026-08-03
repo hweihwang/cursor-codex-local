@@ -124,6 +124,52 @@ describe("quick tunnel", () => {
     expect(sleeps).toBe(0);
   });
 
+  test("waits for an in-flight initial unavailability publication before shutdown completes", async () => {
+    const shutdown = new AbortController();
+    let enterPublication!: () => void;
+    const publicationEntered = new Promise<void>((resolve) => { enterPublication = resolve; });
+    let releasePublication!: () => void;
+    const publicationReleased = new Promise<void>((resolve) => { releasePublication = resolve; });
+    let sleeps = 0;
+    const connected = connectTunnelWithRetry({
+      signal: shutdown.signal,
+      connect: async () => { throw new Error("offline"); },
+      onUnavailable: async () => {
+        enterPublication();
+        await publicationReleased;
+      },
+      sleep: async () => { sleeps += 1; },
+    });
+    await publicationEntered;
+    shutdown.abort(new Error("shutdown"));
+    let settled = false;
+    void connected.then(() => { settled = true; });
+    await Bun.sleep(0);
+    expect(settled).toBeFalse();
+    releasePublication();
+    expect(await connected).toBeNull();
+    expect(sleeps).toBe(0);
+  });
+
+  test("stops a tunnel that finishes connecting after shutdown", async () => {
+    const shutdown = new AbortController();
+    const late = fakeTunnel();
+    let finishConnect!: () => void;
+    const connectReleased = new Promise<void>((resolve) => { finishConnect = resolve; });
+    const connected = connectTunnelWithRetry({
+      signal: shutdown.signal,
+      connect: async () => {
+        await connectReleased;
+        return { tunnel: late.tunnel, url: "https://late.example" };
+      },
+      onUnavailable: () => {},
+    });
+    shutdown.abort(new Error("shutdown"));
+    finishConnect();
+    expect(await connected).toBeNull();
+    expect(late.stops).toBe(1);
+  });
+
   test("restarts a dead tunnel and publishes the replacement URL", async () => {
     const initial = fakeTunnel();
     const replacement = fakeTunnel();
@@ -140,6 +186,30 @@ describe("quick tunnel", () => {
     initial.exit(1);
     expect(await ready).toEqual(["https://new.trycloudflare.com", "https://old.trycloudflare.com"]);
     expect(unavailable[0]).toContain("code 1");
+    await supervisor.stop();
+    expect(replacement.stops).toBe(1);
+  });
+
+  test("restarts a tunnel whose process stays alive after its public URL dies", async () => {
+    const initial = fakeTunnel();
+    const replacement = fakeTunnel();
+    const unavailable: string[] = [];
+    let resolveReady!: (value: [string, string]) => void;
+    const ready = new Promise<[string, string]>((resolve) => { resolveReady = resolve; });
+    const supervisor = new TunnelSupervisor({ tunnel: initial.tunnel, url: "https://dead.trycloudflare.com" }, {
+      restart: async () => ({ tunnel: replacement.tunnel, url: "https://new.trycloudflare.com" }),
+      check: async (url) => {
+        if (url.includes("dead")) throw new Error("hostname no longer resolves");
+      },
+      checkIntervalMs: 0,
+      onUnavailable: (message) => { unavailable.push(message); },
+      onReady: (url, previous) => { resolveReady([url, previous]); },
+      sleep: async () => {},
+    });
+    supervisor.start();
+    expect(await ready).toEqual(["https://new.trycloudflare.com", "https://dead.trycloudflare.com"]);
+    expect(initial.stops).toBe(1);
+    expect(unavailable[0]).toContain("became unreachable: hostname no longer resolves");
     await supervisor.stop();
     expect(replacement.stops).toBe(1);
   });
@@ -186,6 +256,39 @@ describe("quick tunnel", () => {
     expect(unavailable.some((message) => message.includes("readiness publication failed"))).toBeTrue();
     expect(replacement.stops).toBe(0);
     await supervisor.stop();
+  });
+
+  test("quiesces recovery publications without dropping the live tunnel", async () => {
+    const initial = fakeTunnel();
+    const replacement = fakeTunnel();
+    let enterPublication!: () => void;
+    const publicationEntered = new Promise<void>((resolve) => { enterPublication = resolve; });
+    let releasePublication!: () => void;
+    const publicationReleased = new Promise<void>((resolve) => { releasePublication = resolve; });
+    const supervisor = new TunnelSupervisor({ tunnel: initial.tunnel, url: "https://old.example" }, {
+      restart: async () => ({ tunnel: replacement.tunnel, url: "https://new.example" }),
+      onUnavailable: () => {},
+      onReady: async () => {
+        enterPublication();
+        await publicationReleased;
+      },
+      sleep: async () => {},
+    });
+    supervisor.start();
+    initial.exit(1);
+    await publicationEntered;
+
+    let quiesced = false;
+    const quiesce = supervisor.quiesce().then(() => { quiesced = true; });
+    await Bun.sleep(0);
+    expect(quiesced).toBeFalse();
+    expect(replacement.stops).toBe(0);
+
+    releasePublication();
+    await quiesce;
+    expect(replacement.stops).toBe(0);
+    await supervisor.stop();
+    expect(replacement.stops).toBe(1);
   });
 
   test("aborts a pending restart during shutdown", async () => {

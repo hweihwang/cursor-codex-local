@@ -1,8 +1,9 @@
 import { describe, expect, test } from "bun:test";
 import { ConversationStateStore } from "../src/conversation-state.ts";
 import { AppError } from "../src/errors.ts";
-import { Logger } from "../src/log.ts";
-import { createRequestHandler, streamRetryDelayMs, type ServerDependencies } from "../src/server.ts";
+import { createRequestHandler, streamRetryDelayMs } from "../src/server.ts";
+import type { ResponseTelemetry } from "../src/types.ts";
+import { codexTestServerDependencies, type CodexTestServerDependencies } from "./provider-test-helpers.ts";
 
 function upstreamSse(events: Record<string, unknown>[]): Response {
   return new Response(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), {
@@ -21,40 +22,8 @@ function successfulSse(text = "ok"): Response {
 function dependencies(responseFactory = () => upstreamSse([
   { type: "response.output_text.delta", item_id: "m1", delta: "hello" },
   { type: "response.completed", response: { status: "completed", usage: { input_tokens: 2, output_tokens: 1 } } },
-])): ServerDependencies {
-  return {
-    config: {
-      host: "127.0.0.1",
-      port: 0,
-      tunnel: false,
-      defaultModel: "ccl-gpt-5.6-sol-max",
-      defaultReasoningEffort: "max",
-      nativeWebSearch: true,
-      verbose: false,
-    },
-    buildId: "test-build",
-    proxyKey: "secret",
-    installationId: "11111111-1111-4111-8111-111111111111",
-    instanceNonce: "test-instance",
-    models: [{
-      slug: "gpt-5.6-sol",
-      publicId: "ccl-gpt-5.6-sol",
-      displayName: "GPT",
-      defaultReasoningEffort: "low",
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max"],
-      useResponsesLite: false,
-      supportsParallelToolCalls: true,
-      supportsPriority: true,
-      supportsWebSearch: true,
-      inputModalities: ["text", "image"],
-      supportsImageDetailOriginal: true,
-      supportsReasoningSummary: true,
-      supportVerbosity: true,
-      defaultVerbosity: "low",
-    }],
-    upstream: { start: async () => responseFactory() },
-    logger: new Logger(false),
-  };
+]), options: { state?: ConversationStateStore; nativeWebSearch?: boolean } = {}): Promise<CodexTestServerDependencies> {
+  return codexTestServerDependencies(responseFactory, options);
 }
 
 function request(path: string, init: RequestInit = {}): Request {
@@ -69,7 +38,7 @@ describe("HTTP boundary", () => {
   });
 
   test("exposes only a non-sensitive public health route", async () => {
-    const handler = createRequestHandler(dependencies());
+    const handler = createRequestHandler(await dependencies());
     const health = await handler(new Request("http://127.0.0.1/health"));
     expect(health.status).toBe(200);
     expect(await health.json()).toEqual({ status: "ok", instance_nonce: "test-instance", build_id: "test-build" });
@@ -78,7 +47,7 @@ describe("HTTP boundary", () => {
   });
 
   test("authenticates model discovery", async () => {
-    const response = await createRequestHandler(dependencies())(request("/v1/models"));
+    const response = await createRequestHandler(await dependencies())(request("/v1/models"));
     expect(response.status).toBe(200);
     expect((await response.json() as any).data.map((model: any) => model.id)).toEqual([
       "ccl-gpt-5.6-sol-max",
@@ -87,8 +56,8 @@ describe("HTTP boundary", () => {
 
   test("rejects oversized request structures before normalization or retention", async () => {
     let upstreamCalls = 0;
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async () => {
         upstreamCalls += 1;
         return successfulSse();
@@ -136,8 +105,8 @@ describe("HTTP boundary", () => {
     let release!: () => void;
     const allStarted = new Promise<void>((resolve) => { resolveStarted = resolve; });
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async () => {
         started += 1;
         if (started === 4) resolveStarted();
@@ -169,8 +138,8 @@ describe("HTTP boundary", () => {
     let release!: () => void;
     const allStarted = new Promise<void>((resolve) => { resolveStarted = resolve; });
     const gate = new Promise<void>((resolve) => { release = resolve; });
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async () => {
         started += 1;
         if (started === 32) resolveStarted();
@@ -196,10 +165,71 @@ describe("HTTP boundary", () => {
     expect((await Promise.all(pending)).every((response) => response.status === 200)).toBeTrue();
   });
 
+  test("reports and releases the global in-flight gauge on every request exit path", async () => {
+    const invalidCounts: number[] = [];
+    const invalidDeps = await dependencies();
+    invalidDeps.onInFlightChange = (count) => invalidCounts.push(count);
+    const invalid = await createRequestHandler(invalidDeps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: "{",
+    }));
+    expect(invalid.status).toBe(400);
+    expect(invalidCounts).toEqual([1, 0]);
+
+    const failureCounts: number[] = [];
+    const failureDeps = await dependencies();
+    failureDeps.onInFlightChange = (count) => failureCounts.push(count);
+    failureDeps.testTransport = {
+      start: async () => { throw new AppError("upstream unavailable", 503, "upstream_error"); },
+    };
+    const failed = await createRequestHandler(failureDeps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }], stream: false }),
+    }));
+    expect(failed.status).toBe(503);
+    expect(failureCounts).toEqual([1, 0]);
+
+    const nonStreamingCounts: number[] = [];
+    const nonStreamingDeps = await dependencies();
+    nonStreamingDeps.onInFlightChange = (count) => nonStreamingCounts.push(count);
+    const completed = await createRequestHandler(nonStreamingDeps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }], stream: false }),
+    }));
+    expect(completed.status).toBe(200);
+    expect(nonStreamingCounts).toEqual([1, 0]);
+
+    const counts: number[] = [];
+    const deps = await dependencies();
+    deps.onInFlightChange = (count) => counts.push(count);
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        model: "ccl-gpt-5.6-sol-max",
+        messages: [{ role: "user", content: "hello" }],
+        stream: true,
+      }),
+    }));
+    expect(counts).toEqual([1]);
+    await response.text();
+    expect(counts).toEqual([1, 0]);
+
+    const cancelledCounts: number[] = [];
+    const cancelledDeps = await dependencies();
+    cancelledDeps.onInFlightChange = (count) => cancelledCounts.push(count);
+    const cancelled = await createRequestHandler(cancelledDeps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ messages: [{ role: "user", content: "hello" }], stream: true }),
+    }));
+    expect(cancelledCounts).toEqual([1]);
+    await cancelled.body!.cancel("client disconnected");
+    expect(cancelledCounts).toEqual([1, 0]);
+  });
+
   test("forces hidden base-model requests to max and rejects every other model", async () => {
     const bodies: any[] = [];
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         bodies.push(structuredClone(upstreamRequest.body));
         return successfulSse();
@@ -233,7 +263,7 @@ describe("HTTP boundary", () => {
   });
 
   test("streams mapped Chat chunks and a terminal marker", async () => {
-    const response = await createRequestHandler(dependencies())(request("/v1/chat/completions", {
+    const response = await createRequestHandler(await dependencies())(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ model: "ccl-gpt-5.6-sol", input: [{ role: "user", content: "hi" }], stream: true }),
     }));
@@ -247,9 +277,9 @@ describe("HTTP boundary", () => {
   test("reports safe real-response cache, reasoning, tool, and transport telemetry", async () => {
     const snapshots: any[] = [];
     const upstreamBodies: any[] = [];
-    const deps = dependencies();
+    const deps = await dependencies();
     deps.onResponse = (snapshot) => snapshots.push(snapshot);
-    deps.upstream = {
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         upstreamBodies.push(structuredClone(upstreamRequest.body));
         upstreamRequest.onDiagnostics?.({
@@ -356,7 +386,7 @@ describe("HTTP boundary", () => {
   });
 
   test("reports truncated upstream streams as errors", async () => {
-    const response = await createRequestHandler(dependencies(() => upstreamSse([
+    const response = await createRequestHandler(await dependencies(() => upstreamSse([
       { type: "response.output_text.delta", item_id: "m1", delta: "partial" },
     ])))(request("/v1/chat/completions", {
       method: "POST",
@@ -369,15 +399,30 @@ describe("HTTP boundary", () => {
 
   test("retries a retryable stream failure only before visible output", async () => {
     let calls = 0;
-    const deps = dependencies(() => {
-      calls += 1;
-      return calls === 1
-        ? upstreamSse([{ type: "response.failed", response: { error: { code: "server_overloaded", message: "busy", retry_after_ms: 0 } } }])
-        : upstreamSse([
-          { type: "response.output_text.delta", item_id: "m1", delta: "recovered" },
-          { type: "response.completed", response: { status: "completed" } },
-        ]);
-    });
+    const snapshots: ResponseTelemetry[] = [];
+    const deps = await dependencies();
+    deps.onResponse = (snapshot) => snapshots.push(snapshot);
+    deps.testTransport = {
+      start: async (upstreamRequest) => {
+        calls += 1;
+        upstreamRequest.onAttempt?.({
+          attempt: 1,
+          transport: "http",
+          credentialPosition: null,
+          startedMs: 0,
+          elapsedMs: 1,
+          status: 200,
+          outcome: "succeeded",
+          retryAfterMs: null,
+        });
+        return calls === 1
+          ? upstreamSse([{ type: "response.failed", response: { error: { status: 503, code: "server_overloaded", message: "busy", retry_after_ms: 0 } } }])
+          : upstreamSse([
+            { type: "response.output_text.delta", item_id: "m1", delta: "recovered" },
+            { type: "response.completed", response: { status: "completed" } },
+          ]);
+      },
+    };
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
@@ -386,13 +431,17 @@ describe("HTTP boundary", () => {
     expect(calls).toBe(2);
     expect(text).toContain("recovered");
     expect(text).not.toContain('"error"');
+    expect(snapshots[0]!.upstreamAttempts).toMatchObject([
+      { attempt: 1, status: 503, outcome: "retryable_error" },
+      { attempt: 2, status: 200, outcome: "succeeded" },
+    ]);
   });
 
   test("retries an outputless completed response with fresh routing", async () => {
     let calls = 0;
     const turnStates: Array<string | null | undefined> = [];
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         calls += 1;
         turnStates.push(upstreamRequest.turnState);
@@ -419,7 +468,7 @@ describe("HTTP boundary", () => {
 
   test("bounds repeated outputless completions to one retry", async () => {
     let calls = 0;
-    const deps = dependencies(() => {
+    const deps = await dependencies(() => {
       calls += 1;
       return upstreamSse([{ type: "response.completed", response: { status: "completed", output: [] } }]);
     });
@@ -434,9 +483,9 @@ describe("HTTP boundary", () => {
 
   test("recovers from the known Lite search rejection without disabling later requests", async () => {
     const requests: any[] = [];
-    const deps = dependencies();
-    deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testModels[0]!.useResponsesLite = true;
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         requests.push({
           body: structuredClone(upstreamRequest.body),
@@ -477,9 +526,9 @@ describe("HTTP boundary", () => {
 
   test("recovers from the known Lite search rejection delivered over the event stream", async () => {
     const requests: any[] = [];
-    const deps = dependencies();
-    deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testModels[0]!.useResponsesLite = true;
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         requests.push({
           body: structuredClone(upstreamRequest.body),
@@ -529,9 +578,9 @@ describe("HTTP boundary", () => {
       },
     ]) {
       let calls = 0;
-      const deps = dependencies();
-      deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
-      deps.upstream = {
+      const deps = await dependencies();
+      deps.testModels[0]!.useResponsesLite = true;
+      deps.testTransport = {
         start: async () => {
           calls += 1;
           throw new AppError(
@@ -557,10 +606,9 @@ describe("HTTP boundary", () => {
     state.clear = () => { clearedReplay += 1; };
     state.clearTurnState = () => { clearedTurnState += 1; };
     let calls = 0;
-    const deps = dependencies();
-    deps.state = state;
-    deps.models[0] = { ...deps.models[0]!, useResponsesLite: true };
-    deps.upstream = {
+    const deps = await dependencies(undefined, { state });
+    deps.testModels[0]!.useResponsesLite = true;
+    deps.testTransport = {
       start: async () => {
         calls += 1;
         if (calls === 1) {
@@ -584,9 +632,8 @@ describe("HTTP boundary", () => {
 
   test("the native-search kill switch preserves explicit client search", async () => {
     const bodies: any[] = [];
-    const deps = dependencies();
-    deps.config.nativeWebSearch = false;
-    deps.upstream = {
+    const deps = await dependencies(undefined, { nativeWebSearch: false });
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         bodies.push(structuredClone(upstreamRequest.body));
         return successfulSse();
@@ -611,8 +658,8 @@ describe("HTTP boundary", () => {
 
   test("repairs streamed invalid reasoning and clears sticky state before retry", async () => {
     const requests: any[] = [];
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         requests.push({ body: structuredClone(upstreamRequest.body), turnState: upstreamRequest.turnState });
         if (requests.length === 1) {
@@ -643,7 +690,7 @@ describe("HTTP boundary", () => {
 
   test("does not retry after emitting model output", async () => {
     let calls = 0;
-    const deps = dependencies(() => {
+    const deps = await dependencies(() => {
       calls += 1;
       return upstreamSse([
         { type: "response.output_text.delta", item_id: "m1", delta: "partial" },
@@ -660,6 +707,27 @@ describe("HTTP boundary", () => {
     expect(text).toContain("server_overloaded");
   });
 
+  test("marks Codex unready after a durable streamed auth rejection", async () => {
+    const deps = await dependencies(() => upstreamSse([
+      { type: "response.output_text.delta", item_id: "m1", delta: "partial" },
+      {
+        type: "response.failed",
+        response: { error: { status: 401, code: "invalid_token", message: "Unauthorized" } },
+      },
+    ]));
+    const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
+    }));
+    const text = await response.text();
+    expect(text).toContain("partial");
+    expect(text).toContain("invalid_token");
+    expect(deps.registry.summaries()[0]).toMatchObject({
+      ready: false,
+      reasonCode: "codex_auth_rejected",
+    });
+  });
+
   test("threads websocket quota into diagnostics and the final streamed 429", async () => {
     const observed: any[] = [];
     const now = Date.now();
@@ -668,9 +736,9 @@ describe("HTTP boundary", () => {
       primary: { usedPercent: 94, windowMinutes: 300, resetsAt: Math.floor(now / 1_000) + 3_600 },
       observedAt: now,
     };
-    const deps = dependencies();
+    const deps = await dependencies();
     deps.onRateLimits = (value) => observed.push(value);
-    deps.upstream = {
+    deps.testTransport = {
       start: async () => {
         return upstreamSse([
           {
@@ -707,9 +775,9 @@ describe("HTTP boundary", () => {
 
   test("ignores an out-of-order request quota snapshot", async () => {
     const observed: any[] = [];
-    const deps = dependencies();
+    const deps = await dependencies();
     deps.onRateLimits = (value) => observed.push(value);
-    deps.upstream = {
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         const latest = {
           limitName: "codex",
@@ -732,8 +800,8 @@ describe("HTTP boundary", () => {
 
   test("prioritizes explicit cache identity and forwards host attestation", async () => {
     let captured: any;
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         captured = upstreamRequest;
         return successfulSse();
@@ -758,10 +826,33 @@ describe("HTTP boundary", () => {
     expect(captured.attestation).toBe("host-issued");
   });
 
+  test("ignores primitive turn metadata in headers and request bodies", async () => {
+    const deps = await dependencies();
+    const handler = createRequestHandler(deps);
+    const headerResponse = await handler(request("/v1/chat/completions", {
+      method: "POST",
+      headers: { "x-codex-turn-metadata": "null" },
+      body: JSON.stringify({ input: [{ role: "user", content: "header" }], stream: false }),
+    }));
+    expect(headerResponse.status).toBe(200);
+    await headerResponse.text();
+
+    const bodyResponse = await handler(request("/v1/chat/completions", {
+      method: "POST",
+      body: JSON.stringify({
+        client_metadata: { "x-codex-turn-metadata": "[]" },
+        input: [{ role: "user", content: "body" }],
+        stream: false,
+      }),
+    }));
+    expect(bodyResponse.status).toBe(200);
+    await bodyResponse.text();
+  });
+
   test("drops an oversized host attestation", async () => {
     let captured: any;
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         captured = upstreamRequest;
         return successfulSse();
@@ -778,8 +869,8 @@ describe("HTTP boundary", () => {
 
   test("keeps non-ASCII body thread identities stable after cache-key normalization", async () => {
     const keys: string[] = [];
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         keys.push(upstreamRequest.promptCacheKey);
         return successfulSse();
@@ -794,8 +885,10 @@ describe("HTTP boundary", () => {
   });
 
   test("returns typed status and Retry-After when upstream retries are exhausted", async () => {
-    const deps = dependencies();
-    deps.upstream = {
+    const deps = await dependencies();
+    const snapshots: ResponseTelemetry[] = [];
+    deps.onResponse = (snapshot) => snapshots.push(snapshot);
+    deps.testTransport = {
       start: async () => { throw new AppError("limited", 429, "rate_limit_error", "rate_limit_exceeded", 3_500, true); },
     };
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
@@ -805,11 +898,19 @@ describe("HTTP boundary", () => {
     expect(response.status).toBe(429);
     expect(response.headers.get("retry-after")).toBe("4");
     expect((await response.json() as any).error.type).toBe("rate_limit_error");
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toMatchObject({
+      terminalOutcome: "upstream_error",
+      status: 429,
+      errorCode: "rate_limit_exceeded",
+      usage: null,
+    });
   });
 
   test("cancels the upstream stream when the Chat client disconnects", async () => {
     let cancelled = false;
-    const deps = dependencies(() => new Response(new ReadableStream<Uint8Array>({
+    const snapshots: ResponseTelemetry[] = [];
+    const deps = await dependencies(() => new Response(new ReadableStream<Uint8Array>({
       start(controller) {
         controller.enqueue(new TextEncoder().encode('data: {"type":"response.created","response":{}}\n\n'));
       },
@@ -817,6 +918,7 @@ describe("HTTP boundary", () => {
         cancelled = true;
       },
     }), { status: 200, headers: { "content-type": "text/event-stream" } }));
+    deps.onResponse = (snapshot) => snapshots.push(snapshot);
     const response = await createRequestHandler(deps)(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: true }),
@@ -826,10 +928,16 @@ describe("HTTP boundary", () => {
     await reader.cancel("client disconnected");
     await Bun.sleep(0);
     expect(cancelled).toBeTrue();
+    expect(snapshots).toHaveLength(1);
+    expect(snapshots[0]).toMatchObject({
+      terminalOutcome: "client_aborted",
+      errorCode: "client_aborted",
+      usage: null,
+    });
   });
 
   test("returns a real Chat Completion for non-streaming callers", async () => {
-    const response = await createRequestHandler(dependencies())(request("/v1/chat/completions", {
+    const response = await createRequestHandler(await dependencies())(request("/v1/chat/completions", {
       method: "POST",
       body: JSON.stringify({ input: [{ role: "user", content: "hi" }], stream: false }),
     }));
@@ -842,9 +950,9 @@ describe("HTTP boundary", () => {
   test("preserves reasoning and sticky routing across a complete tool loop", async () => {
     const requests: any[] = [];
     const snapshots: any[] = [];
-    const deps = dependencies();
+    const deps = await dependencies();
     deps.onResponse = (snapshot) => snapshots.push(snapshot);
-    deps.upstream = {
+    deps.testTransport = {
       start: async (upstreamRequest) => {
         requests.push(upstreamRequest);
         if (requests.length === 1) {

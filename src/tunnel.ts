@@ -31,6 +31,8 @@ export interface TunnelSupervisorOptions {
   restart: (signal: AbortSignal) => Promise<StartedTunnel>;
   onUnavailable: (message: string) => Promise<void> | void;
   onReady: (url: string, previousUrl: string) => Promise<void> | void;
+  check?: (url: string, signal: AbortSignal) => Promise<void>;
+  checkIntervalMs?: number;
   sleep?: (milliseconds: number, signal: AbortSignal) => Promise<void>;
 }
 
@@ -39,15 +41,22 @@ export async function connectTunnelWithRetry(options: TunnelConnectOptions): Pro
   const maxDelay = options.maxDelayMs ?? 60_000;
   while (!options.signal.aborted) {
     try {
-      return await options.connect(options.signal);
+      const started = await options.connect(options.signal);
+      if (options.signal.aborted) {
+        await started.tunnel.stop().catch(() => {});
+        return null;
+      }
+      return started;
     } catch (error) {
       if (options.signal.aborted) return null;
       const message = `Cloudflare tunnel startup failed: ${error instanceof Error ? error.message : String(error)}`;
+      const publication = Promise.resolve().then(() => options.onUnavailable(message));
       try {
-        await abortable(Promise.resolve().then(() => options.onUnavailable(message)), options.signal);
+        await publication;
       } catch {
         if (options.signal.aborted) return null;
       }
+      if (options.signal.aborted) return null;
       try {
         const sleep = options.sleep ? options.sleep(delay, options.signal) : Bun.sleep(delay);
         await abortable(sleep, options.signal);
@@ -65,7 +74,9 @@ export class TunnelSupervisor {
   private current: StartedTunnel;
   private stopped = false;
   private monitorPromise: Promise<void> | null = null;
+  private quiescePromise: Promise<void> | null = null;
   private stopPromise: Promise<void> | null = null;
+  private readonly pendingObservers = new Set<Promise<void>>();
   private readonly shutdown = new AbortController();
 
   constructor(initial: StartedTunnel, private readonly options: TunnelSupervisorOptions) {
@@ -81,29 +92,36 @@ export class TunnelSupervisor {
     return this.stopPromise ??= this.stopOnce();
   }
 
-  private async stopOnce(): Promise<void> {
+  quiesce(): Promise<void> {
+    return this.quiescePromise ??= this.quiesceOnce();
+  }
+
+  private async quiesceOnce(): Promise<void> {
     this.stopped = true;
     this.shutdown.abort(new DOMException("Cloudflare tunnel supervisor stopped", "AbortError"));
-    try {
-      await this.current.tunnel.stop();
-    } finally {
-      await this.monitorPromise?.catch(() => {});
-    }
+    await this.monitorPromise?.catch(() => {});
+    await Promise.allSettled([...this.pendingObservers]);
+  }
+
+  private async stopOnce(): Promise<void> {
+    await this.quiesce();
+    await this.current.tunnel.stop();
   }
 
   private async monitor(): Promise<void> {
     const signal = this.shutdown.signal;
     while (!this.stopped) {
       const observed = this.current;
-      let code: number;
+      let unavailable: { message: string; stop: boolean };
       try {
-        code = await abortable(observed.tunnel.exited, signal);
+        unavailable = await this.waitUntilUnavailable(observed, signal);
       } catch (error) {
         if (signal.aborted) return;
         throw error;
       }
       if (this.stopped || this.current !== observed) continue;
-      await this.reportUnavailable(`Cloudflare tunnel stopped unexpectedly (code ${code})`);
+      if (unavailable.stop) await observed.tunnel.stop().catch(() => {});
+      await this.reportUnavailable(unavailable.message);
       let delay = 250;
       while (!this.stopped) {
         try {
@@ -126,7 +144,7 @@ export class TunnelSupervisor {
           let publicationDelay = 250;
           while (!this.stopped) {
             try {
-              await abortable(Promise.resolve().then(() => this.options.onReady(restarted.url, previousUrl)), signal);
+              await abortable(this.observe(() => this.options.onReady(restarted.url, previousUrl)), signal);
               break;
             } catch (error) {
               if (signal.aborted) return;
@@ -149,13 +167,61 @@ export class TunnelSupervisor {
     }
   }
 
+  private async waitUntilUnavailable(
+    observed: StartedTunnel,
+    signal: AbortSignal,
+  ): Promise<{ message: string; stop: boolean }> {
+    if (!this.options.check) {
+      const code = await abortable(observed.tunnel.exited, signal);
+      return { message: `Cloudflare tunnel stopped unexpectedly (code ${code})`, stop: false };
+    }
+    const cycle = new AbortController();
+    const cycleSignal = AbortSignal.any([signal, cycle.signal]);
+    const exited = abortable(observed.tunnel.exited, cycleSignal).then((code) => ({
+      message: `Cloudflare tunnel stopped unexpectedly (code ${code})`,
+      stop: false,
+    }));
+    const unreachable = (async () => {
+      while (true) {
+        const sleep = this.options.sleep
+          ? this.options.sleep(this.options.checkIntervalMs ?? 15_000, cycleSignal)
+          : Bun.sleep(this.options.checkIntervalMs ?? 15_000);
+        await abortable(sleep, cycleSignal);
+        try {
+          await abortable(this.options.check!(observed.url, cycleSignal), cycleSignal);
+        } catch (error) {
+          if (cycleSignal.aborted) throw error;
+          return {
+            message: `Cloudflare tunnel became unreachable: ${error instanceof Error ? error.message : String(error)}`,
+            stop: true,
+          };
+        }
+      }
+    })();
+    try {
+      return await Promise.race([exited, unreachable]);
+    } finally {
+      cycle.abort(new DOMException("Cloudflare tunnel observation ended", "AbortError"));
+    }
+  }
+
   private async reportUnavailable(message: string): Promise<void> {
     if (this.shutdown.signal.aborted) return;
     try {
-      await abortable(Promise.resolve().then(() => this.options.onUnavailable(message)), this.shutdown.signal);
+      await abortable(this.observe(() => this.options.onUnavailable(message)), this.shutdown.signal);
     } catch {
       // Observer failures must not stop tunnel recovery.
     }
+  }
+
+  private observe(callback: () => Promise<void> | void): Promise<void> {
+    const pending = Promise.resolve().then(callback);
+    this.pendingObservers.add(pending);
+    void pending.then(
+      () => { this.pendingObservers.delete(pending); },
+      () => { this.pendingObservers.delete(pending); },
+    );
+    return pending;
   }
 }
 

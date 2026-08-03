@@ -1,7 +1,8 @@
 import { CodexAuth } from "../src/auth/codex-auth.ts";
-import { ConversationStateStore } from "../src/conversation-state.ts";
 import { Logger } from "../src/log.ts";
 import { loadModels } from "../src/models.ts";
+import { parseProvidersConfig } from "../src/provider-config.ts";
+import { ProviderRegistry } from "../src/provider-registry.ts";
 import type { WebSocketLike } from "../src/responses-websocket.ts";
 import { createRequestHandler } from "../src/server.ts";
 import type { JsonObject, RateLimitSnapshot, ResponseTelemetry } from "../src/types.ts";
@@ -151,6 +152,22 @@ const model = models.find((item) => item.slug === "gpt-5.6-sol");
 if (!model) throw new Error("gpt-5.6-sol is unavailable");
 let latestRateLimit: RateLimitSnapshot | null = null;
 const responseTelemetry: ResponseTelemetry[] = [];
+const registry = await ProviderRegistry.create(parseProvidersConfig({
+  schemaVersion: 1,
+  defaultModel: model.publicId,
+  providers: [{
+    id: crypto.randomUUID(),
+    name: "Live Codex",
+    type: "codex_subscription",
+    codexHome: "/unused-live-e2e",
+    experimental: { nativeWebSearch: true },
+    models: [{ alias: model.publicId, upstreamModel: model.slug, reasoningEffort: "max" }],
+  }],
+}), {
+  createCodexAuth: () => auth,
+  loadCodexModels: async () => models,
+  createCodexUpstream: () => recording,
+});
 const handler = createRequestHandler({
   config: {
     host: "127.0.0.1",
@@ -165,10 +182,8 @@ const handler = createRequestHandler({
   proxyKey: "live-test-key",
   installationId: crypto.randomUUID(),
   instanceNonce: "live-e2e-instance",
-  models,
-  upstream: recording,
+  registry,
   logger: new Logger(false),
-  state: new ConversationStateStore(),
   onRateLimits: (snapshot) => { latestRateLimit = snapshot; },
   onResponse: (snapshot) => { responseTelemetry.push(snapshot); },
 });
@@ -541,6 +556,7 @@ process.stdout.write(`${JSON.stringify({
 })}\n`);
 actual.close();
 httpOnly.close();
+registry.close();
 
 async function call(body: JsonObject): Promise<{
   content: string;
@@ -563,7 +579,11 @@ async function call(body: JsonObject): Promise<{
   if (!response.ok) {
     const errorBody = asObject(safeJson(text));
     const detail = asObject(errorBody?.error);
-    throw new Error(`live proxy request failed: ${typeof detail?.message === "string" ? detail.message : `HTTP ${response.status}`}`);
+    throw liveCallError(
+      typeof detail?.message === "string" ? detail.message : `HTTP ${response.status}`,
+      recordStart,
+      websocketSendStart,
+    );
   }
   const chunks = text.split(/\n\n/).flatMap((block) => {
     const line = block.split(/\r?\n/).find((value) => value.startsWith("data: "));
@@ -573,7 +593,7 @@ async function call(body: JsonObject): Promise<{
   const streamError = chunks.map((chunk) => asObject(chunk.error)).find((error) => error);
   if (streamError) {
     const detail = typeof streamError.message === "string" ? streamError.message : `HTTP ${response.status}`;
-    throw new Error(`live proxy request failed: ${detail}`);
+    throw liveCallError(detail, recordStart, websocketSendStart);
   }
   const deltas = chunks.flatMap((chunk) => Array.isArray(chunk.choices) ? chunk.choices : [])
     .map((choice) => asObject(asObject(choice)?.delta))
@@ -610,6 +630,13 @@ async function call(body: JsonObject): Promise<{
     records: records.slice(recordStart),
     websocketSends: websocketSends.slice(websocketSendStart),
   };
+}
+
+function liveCallError(message: string, recordStart: number, websocketSendStart: number): Error {
+  return new Error(`live proxy request failed on logical call ${responseTelemetry.length + 1}: ${message} (${JSON.stringify({
+    records: records.slice(recordStart),
+    websocketSends: websocketSends.slice(websocketSendStart),
+  })})`);
 }
 
 function asObject(value: unknown): JsonObject | null {

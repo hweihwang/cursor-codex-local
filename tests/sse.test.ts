@@ -47,6 +47,23 @@ describe("SSE parser", () => {
     expect(cancelled).toBeTrue();
   });
 
+  test("does not treat an abort-driven reader EOF as a completed stream", async () => {
+    const abort = new AbortController();
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode('data: {"type":"response.output_text.delta","delta":"started"}\n\n'));
+      },
+    });
+    const events = parseSse(stream, {
+      firstEventTimeoutMs: 100,
+      idleEventTimeoutMs: 100,
+      signal: abort.signal,
+    });
+    expect((await events.next()).done).toBeFalse();
+    abort.abort(new DOMException("Aborted", "AbortError"));
+    await expect(events.next()).rejects.toMatchObject({ name: "AbortError" });
+  });
+
   test("uses an absolute first-event deadline despite trickled bytes", async () => {
     let timer: ReturnType<typeof setInterval> | undefined;
     const stream = new ReadableStream<Uint8Array>({
