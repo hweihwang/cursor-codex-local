@@ -27,6 +27,7 @@ async function harness() {
   let restarts = 0;
   let runtime: RuntimeState | null = null;
   const runtimeActions: string[] = [];
+  let restartGate: Promise<void> | null = null;
   let cursorApplies = 0;
   let cursorAvailable = true;
   const controls = new ProviderControls({
@@ -44,7 +45,7 @@ async function harness() {
     openBrowser: false,
     readRuntime: async () => runtime,
     runtimeActions: {
-      setMode: async (mode) => { runtimeActions.push(`mode:${mode}`); },
+      restartProxy: async () => { runtimeActions.push("restart"); await restartGate; return "restarted"; },
       copyProxyKey: async () => { runtimeActions.push("copy"); },
       rotateProxyKey: async () => { runtimeActions.push("rotate"); return "restarted"; },
       revokeProxyKey: async () => { runtimeActions.push("revoke"); return true; },
@@ -95,6 +96,7 @@ async function harness() {
     cursorApplies: () => cursorApplies,
     setCursorAvailable: (value: boolean) => { cursorAvailable = value; },
     setRuntime: (value: RuntimeState | null) => { runtime = value; },
+    setRestartGate: (value: Promise<void> | null) => { restartGate = value; },
   };
 }
 
@@ -125,38 +127,53 @@ describe("transient localhost app", () => {
       expect(html).toContain("const focusError=");
       expect(html).toContain("focusError(form,error.message)");
       expect(html).toContain("Recent activity");
-      expect(html).toContain("Latest safe error");
-      expect(html).toContain("Latest quota");
-      expect(html).toContain("Bridge health");
-      expect(html).toContain("Routing & providers");
-      expect(html).toContain("Use local bridge");
-      expect(html).toContain("Tunnel recovery is applied automatically");
-      expect(html).toContain("Cursor will quit and reopen");
-      expect(html).toContain("cursor-refresh");
+      expect(html).toContain("Latest technical error");
+      expect(html).toContain("Bridge status");
+      expect(html).toContain("Public connection interrupted");
+      expect(html).toContain("The bridge is retrying automatically; no configuration was lost.");
+      expect(html).toContain("Restart bridge");
+      expect(html).toContain("Bridge &amp; Cursor");
+      expect(html).toContain("data-view=\"status\"");
+      expect(html).toContain("data-view=\"providers\"");
+      expect(html).toContain("data-view=\"bridge\"");
+      expect(html).not.toContain("Cursor built-ins");
+      expect(html).not.toContain("Use local bridge");
+      expect(html).not.toContain("api('/api/mode'");
+      expect(html).toContain("data-action=\"refresh\"");
+      expect(html).not.toContain("Terminal commands");
       expect(html).toContain("setInterval");
       expect(html).toContain("recentResponses");
-      expect(html).toContain("Request outcomes");
-      expect(html).toContain("provider did not report cost");
-      expect(html).toContain("terminal requests");
-      expect(html).toContain("branch '+(r.branchNumber||1)");
-      expect(html).toContain("Confirm remove");
+      expect(html).toContain("Provider cost");
+      expect(html).toContain("Terminal requests");
+      expect(html).not.toContain("runNumber");
+      expect(html).not.toContain("branchNumber");
+      expect(html).not.toContain("requestNumber");
       expect(html).toContain("body.replacementDefault");
-      expect(html).toContain("Fixed Codex effort");
+      expect(html).toContain("Fixed reasoning effort");
       expect(html).toContain("/api/credential/remove");
       expect(html).toContain("/api/model/remove");
       expect(html).toContain("/api/model/edit");
       expect(html).toContain("Context window tokens");
       expect(html).toContain("Request Cursor Max Mode");
-      expect(html).toContain("cannot raise Cursor's client-managed context limit");
-      expect(html).toContain("renderOverview(snapshot.runtime)");
-      expect(html).toContain("renderActivity(snapshot.runtime)");
+      expect(html).toContain("<details>");
+      expect(html).not.toContain("Capability source");
+      expect(html).not.toContain("Verified date");
+      expect(html).not.toContain(">Credential ID<");
       expect(html).toContain("/api/default/set");
-      expect(html).not.toContain("event.currentTarget.reset");
+      expect(html).toContain("Paste the proxy key into Cursor");
+      expect(html).toContain("Cursor Settings, Models, OpenAI API key");
+      expect(html).toContain("const routeKey=response=>response.observedAt");
+      expect(html).toContain("navigator.clipboard.writeText");
+      expect(html).toContain("data-form-error");
+      expect(html).toContain("Public connection");
+      expect(html).toContain("Default route");
+      expect(html).toContain("if(polling||!live||");
+      expect(html).not.toContain("dataset.activity");
       const script = html.match(/<script[^>]*>([\s\S]*)<\/script>/)?.[1];
       expect(script).toBeDefined();
       expect(() => new Function(script!)).not.toThrow();
       const focusStart = script!.indexOf("const focusError=") + "const focusError=".length;
-      const focusEnd = script!.indexOf("const refresh=", focusStart);
+      const focusEnd = script!.indexOf("const selectView=", focusStart);
       const focusExpression = script!.slice(focusStart, focusEnd).trim().replace(/;$/, "");
       const focusError = new Function(`return ${focusExpression}`)() as (
         form: { querySelectorAll: () => unknown[] },
@@ -178,6 +195,8 @@ describe("transient localhost app", () => {
         synchronized: false,
         configuredBaseUrl: "https://old.example/v1",
       });
+      expect(snapshot.defaults.codexHome.endsWith("/.codex")).toBeTrue();
+      expect(snapshot.commands).toBeUndefined();
       expect(JSON.stringify(snapshot)).not.toContain("must-stay");
       expect((await fetch(`${app.origin}/api/snapshot`)).status).toBe(200);
     } finally {
@@ -270,14 +289,19 @@ describe("transient localhost app", () => {
       await post("/api/model/edit", {
         alias: "work-two",
         input: {
-          capabilities: { contextWindowTokens: 1_000_000, maxOutputTokens: 64_000, source: "live_probe", verifiedAt: "2026-08-03" },
+          capabilities: { contextWindowTokens: 1_000_000, maxOutputTokens: 64_000 },
           cursorMaxMode: true,
         },
       });
       const configured = await (await fetch(`${app.origin}/api/snapshot`, { headers: headers() })).json() as any;
       expect(configured.config.providers[0].models[1]).toMatchObject({
         alias: "work-two",
-        capabilities: { contextWindowTokens: 1_000_000, maxOutputTokens: 64_000, source: "live_probe", verifiedAt: "2026-08-03" },
+        capabilities: {
+          contextWindowTokens: 1_000_000,
+          maxOutputTokens: 64_000,
+          source: "operator_override",
+          verifiedAt: new Date().toISOString().slice(0, 10),
+        },
         cursorMaxMode: true,
       });
       await post("/api/default/set", { alias: "work-two" });
@@ -304,7 +328,6 @@ describe("transient localhost app", () => {
         lastSeenAt: Date.now() - 60_000,
         status: "ready",
         tunnelUrl: null,
-        customApiMode: true,
         lastError: null,
         rateLimit: null,
         telemetry: {},
@@ -326,6 +349,14 @@ describe("transient localhost app", () => {
         ["/api/provider/test", { provider: "none", typo: true }, "unknown field: typo"],
         ["/api/provider/edit", { provider: "none", input: { name: "New", typo: true } }, "unknown field: typo"],
         ["/api/model/add", { provider: "none", input: { alias: "one", upstreamModel: "gpt", typo: true } }, "unknown field: typo"],
+        ["/api/model/add", {
+          provider: "none",
+          input: {
+            alias: "one",
+            upstreamModel: "gpt",
+            capabilities: { contextWindowTokens: 100_000, source: "live_probe", verifiedAt: "2026-08-03" },
+          },
+        }, "unknown field: source"],
         ["/api/provider/add", {
           name: "Work", type: "openai_responses", baseUrl: "https://api.openai.com/v1",
           credentialLabel: "Primary", credentialSecret: "secret", alias: "work", upstreamModel: "gpt",
@@ -333,6 +364,7 @@ describe("transient localhost app", () => {
         }, "unknown field: chatCompatibility"],
         ["/api/key/copy", { extra: true }, "unknown field: extra"],
         ["/api/cursor/apply", { extra: true }, "unknown field: extra"],
+        ["/api/bridge/restart", { extra: true }, "unknown field: extra"],
       ];
       for (const [path, body, message] of cases) {
         const response = await fetch(`${app.origin}${path}`, {
@@ -368,13 +400,13 @@ describe("transient localhost app", () => {
     }
   });
 
-  test("routes Cursor configuration, mode, and key operations through shared lifecycle actions", async () => {
+  test("routes Cursor configuration and key operations through shared lifecycle actions", async () => {
     const { app, runtimeActions, cursorApplies } = await harness();
     try {
       const messages: string[] = [];
       for (const [path, body] of [
         ["/api/cursor/apply", {}],
-        ["/api/mode", { mode: "builtins" }],
+        ["/api/bridge/restart", {}],
         ["/api/key/copy", {}],
         ["/api/key/rotate", {}],
         ["/api/key/revoke", {}],
@@ -388,10 +420,10 @@ describe("transient localhost app", () => {
         messages.push((await response.json() as { message: string }).message);
       }
       expect(cursorApplies()).toBe(1);
-      expect(runtimeActions).toEqual(["mode:local", "mode:builtins", "copy", "rotate", "revoke"]);
+      expect(runtimeActions).toEqual(["restart", "copy", "rotate", "revoke"]);
       expect(messages).toEqual([
         "Cursor configuration saved and Cursor restarted with the active bridge.",
-        "Cursor built-in model mode enabled",
+        "Bridge restart requested",
         "Proxy key copied by the local process",
         "Proxy key rotated. Managed daemon restarted",
         "Proxy key revoked and the managed daemon stopped",
@@ -401,7 +433,34 @@ describe("transient localhost app", () => {
     }
   });
 
-  test("does not change Cursor mode when configuration apply is unavailable", async () => {
+  test("serializes status reads behind a bridge restart", async () => {
+    const { app, runtimeActions, setRestartGate } = await harness();
+    let release!: () => void;
+    setRestartGate(new Promise<void>((resolve) => { release = resolve; }));
+    try {
+      const restart = fetch(`${app.origin}/api/bridge/restart`, {
+        method: "POST",
+        headers: headers({ origin: app.origin }),
+        body: "{}",
+      });
+      while (!runtimeActions.includes("restart")) await Bun.sleep(1);
+      let snapshotSettled = false;
+      const snapshot = fetch(`${app.origin}/api/snapshot`, { headers: headers() }).then((response) => {
+        snapshotSettled = true;
+        return response;
+      });
+      await Bun.sleep(10);
+      expect(snapshotSettled).toBeFalse();
+      release();
+      expect((await restart).status).toBe(200);
+      expect((await snapshot).status).toBe(200);
+    } finally {
+      release();
+      await app.stop();
+    }
+  });
+
+  test("does not apply Cursor configuration when it is unavailable", async () => {
     const { app, runtimeActions, cursorApplies, setCursorAvailable } = await harness();
     setCursorAvailable(false);
     try {

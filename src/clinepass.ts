@@ -35,28 +35,6 @@ export interface ClinePassModel {
   maxOutputTokens?: number | null;
 }
 
-export const CLINEPASS_MODELS: ClinePassModel[] = [{
-  publicId: "ccl-kimi-k3",
-  upstreamId: "cline-pass/kimi-k3",
-  displayName: "Kimi K3 (ClinePass)",
-}];
-
-export function resolveClinePassModel(value: unknown): ClinePassModel | undefined {
-  if (typeof value !== "string") return undefined;
-  return CLINEPASS_MODELS.find((model) => model.publicId === value || model.upstreamId === value);
-}
-
-export function clinePassModelEntries(): JsonObject[] {
-  const created = Math.floor(Date.now() / 1000);
-  return CLINEPASS_MODELS.map((model) => ({
-    id: model.publicId,
-    object: "model",
-    created,
-    owned_by: "clinepass",
-    name: model.displayName,
-  }));
-}
-
 export interface ClinePassClientOptions {
   /** Single-key shorthand for `pool: new ClinePassPool([apiKey])`. */
   apiKey?: string;

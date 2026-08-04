@@ -355,14 +355,8 @@ describe("HTTP boundary", () => {
       transport: "websocket",
       previousResponseReused: true,
       websocketContinuation: "reused",
-      cacheMode: "key-only",
-      cacheFallback: false,
-      turnStateReused: false,
-      turnStateReceived: true,
       replayedReasoningItems: 0,
       clientToolResults: 0,
-      nativeWebSearchAvailable: true,
-      nativeWebSearchInjected: true,
       nativeWebSearchFallback: false,
       suppressedClientWebSearchTools: 1,
       usage: {
@@ -371,13 +365,9 @@ describe("HTTP boundary", () => {
         completion_tokens_details: { reasoning_tokens: 12 },
       },
       output: {
-        items: 3,
         clientToolCalls: 1,
         webSearchCalls: 1,
         urlCitations: 1,
-        reasoningItems: 1,
-        encryptedReasoningItems: 1,
-        reasoningSummaries: 1,
       },
     });
     expect(snapshots[0].firstOutputMs).toBeNumber();

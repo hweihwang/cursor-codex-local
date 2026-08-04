@@ -4,7 +4,6 @@ import {
   CURSOR_STATE_DB_PATH,
   HELPER_STATE_PATH,
   HEARTBEAT_STALE_MS,
-  MODE_PATH,
 } from "./constants.ts";
 import { AppError } from "./errors.ts";
 import { acquireProcessLock } from "./process-lock.ts";
@@ -19,7 +18,6 @@ const RECONCILE_INTERVAL_MS = 5_000;
 export interface CursorApiModeFallbackOptions {
   stateDbPath?: string;
   helperStatePath?: string;
-  modePath?: string;
   lockPath?: string;
   intervalMs?: number;
   now?: () => number;
@@ -86,9 +84,8 @@ export async function reconcileCursorApiMode(
   try {
     const state = await readCursorConfigurationState(stateDbPath);
     if (!state) return "unavailable";
-    const localMode = await readLocalMode(options.modePath ?? MODE_PATH);
     const normalizedEndpoint = endpoint === null ? null : normalizeEndpoint(endpoint);
-    const desired = localMode && normalizedEndpoint !== null && normalizeEndpoint(state.openAIBaseUrl) === normalizedEndpoint;
+    const desired = normalizedEndpoint !== null && normalizeEndpoint(state.openAIBaseUrl) === normalizedEndpoint;
     if (state.useOpenAIKey === desired) return "unchanged";
     const endpointGuard = desired ? ` AND json_extract(value, '$.openAIBaseUrl') = ${sqlString(normalizedEndpoint)}` : "";
     await runSql(stateDbPath, `.timeout 2000
@@ -159,14 +156,13 @@ export interface CursorConfigurationApplyOptions extends CursorConfigurationOpti
   exitTimeoutMs?: number;
 }
 
-export type AutomaticCursorConfigurationResult = "applied" | "unchanged" | "busy" | "builtins" | "unavailable";
+export type AutomaticCursorConfigurationResult = "applied" | "unchanged" | "busy" | "unavailable";
 
 export async function applyCursorConfigurationIfIdle(
   config: ProvidersConfig,
   runtime: RuntimeState | null,
-  options: CursorConfigurationApplyOptions & { localMode: boolean; inFlightRequests: number },
+  options: CursorConfigurationApplyOptions & { inFlightRequests: number },
 ): Promise<AutomaticCursorConfigurationResult> {
-  if (!options.localMode) return "builtins";
   if (options.inFlightRequests > 0) return "busy";
   const status = await inspectCursorConfiguration(config, runtime, options);
   if (!status.available) return "unavailable";
@@ -181,13 +177,18 @@ export async function inspectCursorConfiguration(
   options: CursorConfigurationOptions = {},
 ): Promise<CursorConfigurationStatus> {
   const target = cursorConfigurationTarget(config, runtime, options.now ?? Date.now());
-  if ("reason" in target) return unavailableCursorConfiguration(target.reason, config.defaultModel);
   const stateDbPath = options.stateDbPath ?? CURSOR_STATE_DB_PATH;
+  if ("reason" in target) {
+    const state = await trustedCursorDatabase(stateDbPath)
+      ? await readCursorConfigurationState(stateDbPath).catch(() => null)
+      : null;
+    return unavailableCursorConfiguration(target.reason, config, null, state);
+  }
   if (!await trustedCursorDatabase(stateDbPath)) {
-    return unavailableCursorConfiguration("Cursor state database is unavailable or untrusted", target.defaultModel, target.baseUrl);
+    return unavailableCursorConfiguration("Cursor state database is unavailable or untrusted", config, target.baseUrl);
   }
   const state = await readCursorConfigurationState(stateDbPath).catch(() => null);
-  if (!state) return unavailableCursorConfiguration("Cursor application state is missing or malformed", target.defaultModel, target.baseUrl);
+  if (!state) return unavailableCursorConfiguration("Cursor application state is missing or malformed", config, target.baseUrl);
   return cursorConfigurationStatus(target, state);
 }
 
@@ -515,21 +516,30 @@ function cursorConfigurationStatus(target: CursorConfigurationTarget, state: Cur
 
 function unavailableCursorConfiguration(
   reason: string,
-  defaultModel: string | null,
+  config: ProvidersConfig,
   expectedBaseUrl: string | null = null,
+  state: CursorConfigurationState | null = null,
 ): CursorConfigurationStatus {
+  const defaultModel = config.defaultModel;
+  const aliases = config.providers.flatMap((provider) => provider.models.map((model) => model.alias));
+  const expectedMaxMode = config.providers.flatMap((provider) => provider.models)
+    .find((model) => model.alias === defaultModel)?.cursorMaxMode === true;
   return {
     available: false,
     synchronized: false,
     reason,
     expectedBaseUrl,
-    configuredBaseUrl: null,
-    useOpenAIKey: null,
-    missingModels: [],
+    configuredBaseUrl: state?.openAIBaseUrl ?? null,
+    useOpenAIKey: state?.useOpenAIKey ?? null,
+    missingModels: state ? aliases.filter((alias) => !state.userAddedModels.includes(alias)
+      || !state.enabledModels.includes(alias)
+      || state.disabledModels.includes(alias)) : [],
     defaultModel,
-    defaultSelected: false,
-    configuredMaxMode: null,
-    expectedMaxMode: false,
+    defaultSelected: !!state && !!defaultModel && state.composerModel === defaultModel
+      && state.composerSelectedModel === defaultModel
+      && (!state.emptyDraftPresent || state.emptyDraftModel === defaultModel && state.emptyDraftSelectedModel === defaultModel),
+    configuredMaxMode: state?.composerMaxMode ?? null,
+    expectedMaxMode,
   };
 }
 
@@ -576,14 +586,6 @@ async function trustedCursorDatabase(path: string): Promise<boolean> {
     return info.isFile() && !info.isSymbolicLink() && (uid === undefined || info.uid === uid);
   } catch {
     return false;
-  }
-}
-
-async function readLocalMode(path: string): Promise<boolean> {
-  try {
-    return (await readFile(path, "utf8")).trim() !== "builtins";
-  } catch {
-    return true;
   }
 }
 

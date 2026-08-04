@@ -1,16 +1,20 @@
 import { describe, expect, test } from "bun:test";
 import {
-  CLINEPASS_MODELS,
   ClinePassClient,
   ClinePassPool,
   clinePassKeychainServices,
   discoverClinePassKeys,
+  type ClinePassModel,
 } from "../src/clinepass.ts";
 import { createRequestHandler } from "../src/server.ts";
 import type { JsonObject } from "../src/types.ts";
 import { clineTestServerDependencies } from "./provider-test-helpers.ts";
 
-const KIMI = CLINEPASS_MODELS[0]!;
+const KIMI: ClinePassModel = {
+  publicId: "ccl-kimi-k3",
+  upstreamId: "cline-pass/kimi-k3",
+  displayName: "Kimi K3 (ClinePass)",
+};
 
 function okSse(): Response {
   return new Response(

@@ -7,9 +7,7 @@ import {
   normalizeHelperState,
   proxyBaseUrl,
   proxyIsReady,
-  rateLimitSummary,
   recordHelperHeartbeat,
-  responseTelemetrySummary,
   shouldToggleCursorApiMode,
   supportedExtensionHost,
 } from "../extension/src/state.ts";
@@ -32,7 +30,7 @@ describe("Cursor helper coordination", () => {
   });
 
   test("requires a ready, current proxy heartbeat", () => {
-    const runtime = { schemaVersion: 1 as const, buildId: "build-1", pid: 1, port: 2, lastSeenAt: 100, status: "ready" as const, tunnelUrl: null, customApiMode: true };
+    const runtime = { schemaVersion: 1 as const, buildId: "build-1", pid: 1, port: 2, lastSeenAt: 100, status: "ready" as const, tunnelUrl: null };
     expect(proxyIsReady(runtime, 105, 10)).toBe(true);
     expect(proxyIsReady(runtime, 111, 10)).toBe(false);
     expect(proxyIsReady({ ...runtime, lastSeenAt: 116 }, 105, 10)).toBe(false);
@@ -57,7 +55,6 @@ describe("Cursor helper coordination", () => {
       lastSeenAt: 100,
       status: "ready" as const,
       tunnelUrl: "https://new.trycloudflare.com",
-      customApiMode: true,
     };
     expect(proxyBaseUrl(runtime)).toBe("https://new.trycloudflare.com/v1");
     expect(cursorEndpointMatches(runtime, "https://new.trycloudflare.com/v1/")).toBeTrue();
@@ -74,7 +71,6 @@ describe("Cursor helper coordination", () => {
       lastSeenAt: 100,
       status: "ready" as const,
       tunnelUrl: "https://new.trycloudflare.com",
-      customApiMode: true,
     };
     expect(shouldToggleCursorApiMode(runtime, {
       useOpenAIKey: true,
@@ -114,35 +110,6 @@ describe("Cursor helper coordination", () => {
     });
   });
 
-  test("shows only fresh, valid rate-limit snapshots", () => {
-    const now = Date.UTC(2026, 2, 9, 12);
-    const runtime = {
-      schemaVersion: 1 as const,
-      buildId: "build-1",
-      pid: 1,
-      port: 4321,
-      lastSeenAt: now,
-      status: "ready" as const,
-      tunnelUrl: null,
-      customApiMode: true,
-      rateLimit: {
-        limitName: "gpt-5.6",
-        primary: { usedPercent: 94.25, windowMinutes: 300, resetsAt: Math.floor(now / 1_000) + 3_600 },
-        observedAt: now,
-      },
-    };
-    expect(rateLimitSummary(runtime, now)).toContain("gpt-5.6 primary limit: 94.3% used; resets ");
-    expect(rateLimitSummary({ ...runtime, rateLimit: { ...runtime.rateLimit, observedAt: now - 16 * 60 * 1_000 } }, now)).toBeNull();
-    expect(rateLimitSummary({
-      ...runtime,
-      rateLimit: { ...runtime.rateLimit, primary: { ...runtime.rateLimit.primary, usedPercent: Number.NaN } },
-    }, now)).toBeNull();
-    expect(rateLimitSummary({
-      ...runtime,
-      rateLimit: { ...runtime.rateLimit, primary: { ...runtime.rateLimit.primary, resetsAt: Number.MAX_SAFE_INTEGER } },
-    }, now)).toBe("gpt-5.6 primary limit: 94.3% used");
-  });
-
   test("requires the helper and proxy build identities to match", () => {
     const runtime = {
       schemaVersion: 1 as const,
@@ -152,51 +119,9 @@ describe("Cursor helper coordination", () => {
       lastSeenAt: 100,
       status: "ready" as const,
       tunnelUrl: null,
-      customApiMode: true,
     };
     expect(buildsMatch(runtime, "build-2")).toBeTrue();
     expect(buildsMatch(runtime, "build-1")).toBeFalse();
   });
 
-  test("shows concise fresh response telemetry without model content", () => {
-    const now = Date.UTC(2026, 2, 9, 12);
-    const runtime = {
-      schemaVersion: 1 as const,
-      buildId: "build-1",
-      pid: 1,
-      port: 4321,
-      lastSeenAt: now,
-      status: "ready" as const,
-      tunnelUrl: null,
-      customApiMode: true,
-      telemetry: {
-        lastResponse: {
-          observedAt: now,
-          reasoningEffort: "max",
-          transport: "websocket" as const,
-          previousResponseReused: true,
-          elapsedMs: 8_050,
-          firstOutputMs: 2_040,
-          replayedReasoningItems: 1,
-          clientToolResults: 2,
-          suppressedClientWebSearchTools: 1,
-          usage: {
-            prompt_tokens: 100,
-            completion_tokens: 20,
-            prompt_tokens_details: { cached_tokens: 80 },
-            completion_tokens_details: { reasoning_tokens: 12 },
-          },
-          output: { clientToolCalls: 2, webSearchCalls: 1, urlCitations: 1 },
-        },
-      },
-    };
-    expect(responseTelemetrySummary(runtime, now)).toBe(
-      "Last Codex: WS; 8.1s total; max effort; WS continued; 2s first output; 80/100 cached; 12 reasoning;"
-      + " 2 tool calls; 2 tool results; 1 web search; 1 citation; Cursor search blocked; 1 reasoning replay",
-    );
-    expect(responseTelemetrySummary({
-      ...runtime,
-      telemetry: { lastResponse: { ...runtime.telemetry.lastResponse, observedAt: now - 16 * 60 * 1_000 } },
-    }, now)).toBeNull();
-  });
 });

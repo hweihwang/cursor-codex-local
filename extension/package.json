@@ -21,21 +21,5 @@
   "categories": ["Other"],
   "activationEvents": ["onStartupFinished"],
   "extensionKind": ["ui"],
-  "main": "./extension.js",
-  "contributes": {
-    "commands": [
-      {
-        "command": "cursorCodexLocal.toggleMode",
-        "title": "Cursor Codex Local: Toggle Custom API Mode"
-      },
-      {
-        "command": "cursorCodexLocal.copyBaseUrl",
-        "title": "Cursor Codex Local: Copy OpenAI Base URL"
-      },
-      {
-        "command": "cursorCodexLocal.repairBaseUrl",
-        "title": "Cursor Codex Local: Repair OpenAI Base URL"
-      }
-    ]
-  }
+  "main": "./extension.js"
 }

@@ -29,10 +29,6 @@ const MAX_RETAINED_IDENTITY_BYTES = 4 * 1024;
 const MAX_GLOBAL_IN_FLIGHT = 32;
 const MAX_PER_KEY_IN_FLIGHT = 4;
 const MAX_TELEMETRY_ATTEMPTS = 16;
-const MAX_TELEMETRY_RUNS = 1_024;
-const MAX_TELEMETRY_BRANCHES_PER_RUN = 64;
-const MAX_TELEMETRY_BRANCH_HISTORY = 256;
-const TELEMETRY_RUN_TTL_MS = 24 * 60 * 60 * 1_000;
 
 export interface ServerDependencies {
   config: AppConfig;
@@ -56,7 +52,6 @@ interface ResponseObserver {
 export function createRequestHandler(deps: ServerDependencies): (request: Request) => Promise<Response> {
   const identities = new ConversationIdentityStore();
   const admissions = new RequestAdmissions(deps.onInFlightChange);
-  const telemetryRuns = new TelemetryRunTracker();
   return async (request) => {
     const url = new URL(request.url);
     if (request.method === "GET" && url.pathname === "/health") {
@@ -122,7 +117,6 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
         const client = chatResolved.runtime.chatClient!;
         const identity = clinePassIdentity(request.headers, raw);
         const admissionIdentity = identity ?? identities.resolve(raw, `${chatResolved.providerId}:${chatResolved.alias}`);
-        const telemetryRequest = telemetryRuns.request(chatResolved.providerId, admissionIdentity, raw);
         const chatStartedAt = performance.now();
         let terminalRecorded = false;
         let chatFirstOutputMs: number | null = null;
@@ -146,19 +140,14 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
               upstreamModel: chatResolved.upstreamModel,
               providerId: chatResolved.providerId,
               providerType: chatResolved.providerType,
-              ...telemetryRequest,
               reasoningEffort: null,
               diagnostics: CHAT_HTTP_DIAGNOSTICS,
-              turnStateReceived: false,
               replayedReasoningItems: 0,
               clientToolResults: clientToolResultCount(raw),
-              nativeWebSearchAvailable: false,
-              nativeWebSearchInjected: false,
               nativeWebSearchFallback: false,
               suppressedClientWebSearchTools: 0,
               requestBytes: bytes.byteLength,
               contextWindowTokens: chatResolved.capabilities?.contextWindowTokens ?? null,
-              maxOutputTokens: chatResolved.capabilities?.maxOutputTokens ?? null,
               urlCitations: 0,
               ...options,
             }));
@@ -211,7 +200,6 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
         ? null
         : identities.resolve(raw, routedModel);
       const admissionIdentity = transportIdentity ?? requestBodyIdentity(raw) ?? fallbackIdentity!;
-      const telemetryRequest = telemetryRuns.request(routed.providerId, admissionIdentity, raw);
       const startedAt = performance.now();
       let terminalRecorded = false;
       const emitResponseTelemetry = (snapshot: ResponseTelemetry): void => {
@@ -229,21 +217,16 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
           upstreamModel: routed.upstreamModel,
           providerId: routed.providerId,
           providerType: routed.providerType,
-          ...telemetryRequest,
           reasoningEffort: routed.fixedReasoningEffort,
           diagnostics: null,
-          turnStateReceived: false,
           replayedReasoningItems: 0,
           clientToolResults: clientToolResultCount(raw),
-          nativeWebSearchAvailable: false,
-          nativeWebSearchInjected: false,
           nativeWebSearchFallback: false,
           suppressedClientWebSearchTools: 0,
           elapsedMs: performance.now() - startedAt,
           firstOutputMs: null,
           requestBytes: bytes.byteLength,
           contextWindowTokens: routed.capabilities?.contextWindowTokens ?? null,
-          maxOutputTokens: routed.capabilities?.maxOutputTokens ?? null,
           upstreamAttempts: [],
           items: [],
           urlCitations: 0,
@@ -281,7 +264,6 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
       const clientToolResults = trailingClientToolOutputCount(prepared.body.input);
       let diagnostics: UpstreamDiagnostics | null = null;
       let firstOutputAt: number | null = null;
-      let turnStateReceived = false;
       let nativeWebSearchFallbackUsed = false;
       const upstreamAttempts: UpstreamAttemptTelemetry[] = [];
       let upstreamAttemptNumber = 0;
@@ -295,23 +277,18 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
           upstreamModel: normalized.upstreamModel,
           providerId: routed.providerId,
           providerType: routed.providerType,
-          ...telemetryRequest,
           reasoningEffort: typeof (normalized.upstream.reasoning as JsonObject | undefined)?.effort === "string"
             ? (normalized.upstream.reasoning as JsonObject).effort as string
             : null,
           diagnostics,
-          turnStateReceived,
           replayedReasoningItems: Math.max(0, replayedReasoningItems),
           clientToolResults,
-          nativeWebSearchAvailable: normalized.nativeWebSearchAvailable,
-          nativeWebSearchInjected: normalized.injectedWebSearch,
           nativeWebSearchFallback: nativeWebSearchFallbackUsed,
           suppressedClientWebSearchTools: normalized.suppressedClientWebSearchTools,
           elapsedMs: performance.now() - startedAt,
           firstOutputMs: firstOutputAt === null ? null : firstOutputAt - startedAt,
           requestBytes: bytes.byteLength,
           contextWindowTokens: routed.capabilities?.contextWindowTokens ?? null,
-          maxOutputTokens: routed.capabilities?.maxOutputTokens ?? null,
           upstreamAttempts,
           items: [],
           urlCitations: 0,
@@ -332,23 +309,18 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
               upstreamModel: normalized.upstreamModel,
               providerId: routed.providerId,
               providerType: routed.providerType,
-              ...telemetryRequest,
               reasoningEffort: typeof (normalized.upstream.reasoning as JsonObject | undefined)?.effort === "string"
                 ? (normalized.upstream.reasoning as JsonObject).effort as string
                 : null,
               diagnostics,
-              turnStateReceived,
               replayedReasoningItems: Math.max(0, replayedReasoningItems),
               clientToolResults,
-              nativeWebSearchAvailable: normalized.nativeWebSearchAvailable,
-              nativeWebSearchInjected: normalized.injectedWebSearch,
               nativeWebSearchFallback: nativeWebSearchFallbackUsed,
               suppressedClientWebSearchTools: normalized.suppressedClientWebSearchTools,
               elapsedMs,
               firstOutputMs: firstOutputAt === null ? null : firstOutputAt - startedAt,
               requestBytes: bytes.byteLength,
               contextWindowTokens: routed.capabilities?.contextWindowTokens ?? null,
-              maxOutputTokens: routed.capabilities?.maxOutputTokens ?? null,
               upstreamAttempts,
               items,
               urlCitations,
@@ -402,7 +374,6 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
               sendResponsesLiteHeader,
               attestation: requestAttestation(request.headers),
               onTurnState: (value: string) => {
-                turnStateReceived = true;
                 turnState ??= value;
                 state.captureTurnState(prepared.scope, value);
               },
@@ -434,7 +405,6 @@ export function createRequestHandler(deps: ServerDependencies): (request: Reques
           ? upstream.headers.get("x-codex-turn-state")
           : null;
         if (responseTurnState) {
-          turnStateReceived = true;
           turnState ??= responseTurnState;
           state.captureTurnState(prepared.scope, responseTurnState);
         }
@@ -730,87 +700,6 @@ async function readBodyLimited(request: Request, limit: number): Promise<Uint8Ar
     offset += chunk.byteLength;
   }
   return output;
-}
-
-class TelemetryRunTracker {
-  private readonly runs = new Map<string, {
-    runNumber: number;
-    lastSeenAt: number;
-    branches: Array<{ branchNumber: number; history: string[] }>;
-    nextBranchNumber: number;
-  }>();
-  private requestNumber = 0;
-  private nextRunNumber = 0;
-
-  request(
-    providerId: string,
-    identity: string | null,
-    raw: JsonObject,
-  ): { requestNumber: number; runNumber: number; branchNumber: number } {
-    this.requestNumber += 1;
-    const now = Date.now();
-    if (identity === null) return { requestNumber: this.requestNumber, runNumber: ++this.nextRunNumber, branchNumber: 1 };
-    const key = `${providerId}\0${identity}`;
-    const history = telemetryBranchHistory(raw);
-    const existing = this.runs.get(key);
-    if (existing && now - existing.lastSeenAt <= TELEMETRY_RUN_TTL_MS) {
-      existing.lastSeenAt = now;
-      let branch = bestTelemetryBranch(existing.branches, history);
-      if (!branch) {
-        const branchNumber = ++existing.nextBranchNumber;
-        branch = { branchNumber, history };
-        existing.branches.push(branch);
-        if (existing.branches.length > MAX_TELEMETRY_BRANCHES_PER_RUN) existing.branches.shift();
-      } else if (history.length >= branch.history.length) {
-        branch.history = history;
-      }
-      return { requestNumber: this.requestNumber, runNumber: existing.runNumber, branchNumber: branch.branchNumber };
-    }
-    const runNumber = ++this.nextRunNumber;
-    this.runs.set(key, {
-      runNumber,
-      lastSeenAt: now,
-      branches: [{ branchNumber: 1, history }],
-      nextBranchNumber: 1,
-    });
-    this.prune(now);
-    return { requestNumber: this.requestNumber, runNumber, branchNumber: 1 };
-  }
-
-  private prune(now: number): void {
-    for (const [key, run] of this.runs) {
-      if (now - run.lastSeenAt > TELEMETRY_RUN_TTL_MS) this.runs.delete(key);
-    }
-    while (this.runs.size > MAX_TELEMETRY_RUNS) this.runs.delete(this.runs.keys().next().value!);
-  }
-}
-
-function telemetryBranchHistory(raw: JsonObject): string[] {
-  const source = Array.isArray(raw.messages) ? raw.messages : Array.isArray(raw.input) ? raw.input : [];
-  // ceiling: compare the first 256 history items; upgrade when Cursor emits longer parallel branches without stable IDs.
-  return source.slice(0, MAX_TELEMETRY_BRANCH_HISTORY).map((item) => createHash("sha256").update(JSON.stringify(item)).digest("hex"));
-}
-
-function bestTelemetryBranch(
-  branches: ReadonlyArray<{ branchNumber: number; history: string[] }>,
-  history: readonly string[],
-): { branchNumber: number; history: string[] } | null {
-  let best: { branchNumber: number; history: string[] } | null = null;
-  let bestLength = -1;
-  for (const branch of branches) {
-    const common = commonPrefixLength(branch.history, history);
-    if (common !== Math.min(branch.history.length, history.length) || common < bestLength) continue;
-    best = branch;
-    bestLength = common;
-  }
-  return best;
-}
-
-function commonPrefixLength(left: readonly string[], right: readonly string[]): number {
-  const length = Math.min(left.length, right.length);
-  let index = 0;
-  while (index < length && left[index] === right[index]) index += 1;
-  return index;
 }
 
 class RequestAdmissions {
@@ -1247,37 +1136,26 @@ function responseTelemetry(options: {
   upstreamModel: string;
   providerId?: string;
   providerType?: "codex_subscription" | "openai_responses" | "openai_chat_completions";
-  requestNumber: number;
-  runNumber: number;
-  branchNumber: number;
   terminalOutcome?: ResponseTelemetry["terminalOutcome"];
   status?: number | null;
   errorCode?: string | null;
   reasoningEffort: string | null;
   diagnostics: UpstreamDiagnostics | null;
-  turnStateReceived: boolean;
   replayedReasoningItems: number;
   clientToolResults: number;
-  nativeWebSearchAvailable: boolean;
-  nativeWebSearchInjected: boolean;
   nativeWebSearchFallback: boolean;
   suppressedClientWebSearchTools: number;
   elapsedMs: number;
   firstOutputMs: number | null;
   requestBytes: number;
   contextWindowTokens: number | null;
-  maxOutputTokens: number | null;
   upstreamAttempts: readonly UpstreamAttemptTelemetry[];
   items: readonly JsonObject[];
   urlCitations: number;
   usage: Usage | null;
 }): ResponseTelemetry {
-  const reasoning = options.items.filter((item) => item.type === "reasoning");
   return {
     observedAt: Date.now(),
-    requestNumber: options.requestNumber,
-    runNumber: options.runNumber,
-    branchNumber: options.branchNumber,
     terminalOutcome: options.terminalOutcome ?? "completed",
     status: options.status === undefined ? 200 : options.status,
     errorCode: options.errorCode ?? null,
@@ -1292,32 +1170,20 @@ function responseTelemetry(options: {
     httpFallbackReason: options.diagnostics?.httpFallbackReason ?? null,
     previousResponseReused: options.diagnostics?.previousResponseReused ?? false,
     websocketContinuation: options.diagnostics?.websocketContinuation ?? null,
-    cacheMode: options.diagnostics?.cacheMode ?? null,
-    cacheFallback: options.diagnostics?.cacheFallback ?? false,
-    responsesLiteHeader: options.diagnostics?.responsesLiteHeader ?? false,
-    turnStateReused: options.diagnostics?.turnStateReused ?? false,
-    turnStateReceived: options.turnStateReceived,
     replayedReasoningItems: options.replayedReasoningItems,
     clientToolResults: options.clientToolResults,
-    nativeWebSearchAvailable: options.nativeWebSearchAvailable,
-    nativeWebSearchInjected: options.nativeWebSearchInjected,
     nativeWebSearchFallback: options.nativeWebSearchFallback,
     suppressedClientWebSearchTools: options.suppressedClientWebSearchTools,
     elapsedMs: Math.max(0, Math.round(options.elapsedMs)),
     firstOutputMs: options.firstOutputMs === null ? null : Math.max(0, Math.round(options.firstOutputMs)),
     requestBytes: Math.max(0, Math.round(options.requestBytes)),
     contextWindowTokens: options.contextWindowTokens,
-    maxOutputTokens: options.maxOutputTokens,
     upstreamAttempts: structuredClone(options.upstreamAttempts.slice(-MAX_TELEMETRY_ATTEMPTS)),
     usage: options.usage ? structuredClone(options.usage) : null,
     output: {
-      items: options.items.length,
       clientToolCalls: options.items.filter(isClientToolCall).length,
       webSearchCalls: options.items.filter((item) => item.type === "web_search_call").length,
       urlCitations: options.urlCitations,
-      reasoningItems: reasoning.length,
-      encryptedReasoningItems: reasoning.filter((item) => typeof item.encrypted_content === "string").length,
-      reasoningSummaries: reasoning.filter((item) => Array.isArray(item.summary) && item.summary.length > 0).length,
     },
   };
 }

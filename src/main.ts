@@ -14,7 +14,6 @@ import {
   rotateProxyKey,
   runSetup,
   runUninstall,
-  setMode,
 } from "./commands.ts";
 import {
   APP_NAME,
@@ -33,7 +32,7 @@ import { runLocalApp } from "./local-app.ts";
 import { ProviderConfigStore, type ProvidersConfig } from "./provider-config.ts";
 import { runProviderCommand } from "./provider-cli.ts";
 import { ProviderRegistry } from "./provider-registry.ts";
-import { readCustomApiMode, readRuntimeState, RuntimeHeartbeat, runtimeSnapshotForConfig } from "./runtime.ts";
+import { readRuntimeState, RuntimeHeartbeat, runtimeSnapshotForConfig } from "./runtime.ts";
 import { ProxyKeyStore } from "./security/keychain.ts";
 import { startServer } from "./server.ts";
 import { connectTunnelWithRetry, QuickTunnel, TunnelSupervisor, waitForQuickTunnelBoundary, type StartedTunnel } from "./tunnel.ts";
@@ -67,12 +66,6 @@ export async function main(args: string[]): Promise<void> {
   if (command === "app") {
     if (args.length !== 1) throw new Error("app accepts no arguments");
     return runLocalApp();
-  }
-  if (command === "mode") {
-    if (args.length !== 2 || (args[1] !== "local" && args[1] !== "builtins")) {
-      throw new Error("usage: cursor-codex-local mode local|builtins");
-    }
-    return setMode(args[1] as "local" | "builtins");
   }
   if (command === "uninstall") {
     const options = parseUninstallArguments(args.slice(1));
@@ -191,7 +184,6 @@ async function run(config: AppConfig): Promise<void> {
         if (shuttingDown || shutdown.signal.aborted) return;
         const runtime = runtimeSnapshotForConfig(preparedConfig.config, rawRuntime);
         const result = await applyCursorConfigurationIfIdle(preparedConfig.config, runtime, {
-          localMode: await readCustomApiMode(),
           inFlightRequests,
           refreshRuntime: async () => runtimeSnapshotForConfig(preparedConfig.config, await readRuntimeState()),
         });
@@ -294,7 +286,7 @@ async function run(config: AppConfig): Promise<void> {
         onUnavailable: async (message) => {
           if (shuttingDown || shutdown.signal.aborted) return;
           logger.error(message);
-          await heartbeat?.error(message);
+          await heartbeat?.error(message, "tunnel_unavailable");
         },
       });
       if (!initialTunnel) return null;
@@ -320,7 +312,7 @@ async function run(config: AppConfig): Promise<void> {
           }
           if ((registry?.readyCount() ?? 0) > 0) {
             try {
-              await heartbeat?.error(message);
+              await heartbeat?.error(message, "tunnel_unavailable");
             } catch (error) {
               errors.push(error);
             }
@@ -374,7 +366,7 @@ async function run(config: AppConfig): Promise<void> {
     } else {
       const reasons = registry.summaries().map((provider) => `${provider.name}: ${provider.reason ?? "not ready"}`).join("; ")
         || "no providers are configured";
-      await heartbeat.error(`No providers are ready: ${reasons}`);
+      await heartbeat.error(`No providers are ready: ${reasons}`, "providers_unavailable");
       await cursorApiMode.start(null);
     }
     let previousReadyCount = readyAtStartup;
@@ -459,7 +451,7 @@ export async function reconcileReadinessTransition(options: {
     const errors: unknown[] = [];
     for (const action of [
       () => options.heartbeat.providerState(options.defaultModel, options.summaries, false),
-      () => options.heartbeat.error("No providers are ready"),
+      () => options.heartbeat.error("No providers are ready", "providers_unavailable"),
       () => options.cursorApiMode.setEndpoint(null),
     ]) {
       try {
@@ -607,7 +599,7 @@ function shutdownSignal(): {
 }
 
 function printHelp(): void {
-  process.stdout.write(`cursor-codex-local\n\nCommands:\n  setup [--no-tunnel]\n  uninstall [--keep-config] [--yes]\n  version [--json]\n  models [--json]\n  status [--json]\n  provider add|list|edit|remove|test\n  credential set|remove\n  model add|edit|remove\n  default set\n  app\n  key copy|rotate|revoke\n  mode local|builtins\n\nRun options:\n  --port <port>\n  --no-tunnel\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n  --verbose\n\nDeprecated for v0.2.0 compatibility only:\n  --model <alias>\n  --effort <level>\n  --no-web-search\n`);
+  process.stdout.write(`cursor-codex-local\n\nCommands:\n  app | status [--json] | models [--json]\n  provider add|list|edit|remove|test\n  credential set|remove\n  model add|edit|remove\n  default set\n  key copy|rotate|revoke\n  uninstall [--keep-config] [--yes]\n  version [--json]\n\nRun options:\n  --port <port> | --no-tunnel | --verbose\n  --tunnel-id <cloudflare-uuid> --tunnel-url <https-origin>\n`);
 }
 
 export interface UninstallArguments {

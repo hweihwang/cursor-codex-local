@@ -1,6 +1,6 @@
 import { dirname, join } from "node:path";
 import { BUILD_ID, parseBuildManifest } from "./build-id.ts";
-import { APP_DIR, HEARTBEAT_INTERVAL_MS, HEARTBEAT_STALE_MS, MODE_PATH, RUNTIME_PATH } from "./constants.ts";
+import { APP_DIR, HEARTBEAT_INTERVAL_MS, HEARTBEAT_STALE_MS, RUNTIME_PATH } from "./constants.ts";
 import { atomicWritePrivate, ensurePrivateDir, readTextIfExists, removeIfExists } from "./fs.ts";
 import type { ProvidersConfig } from "./provider-config.ts";
 import type { ProviderRuntimeSummary, RateLimitSnapshot, ResponseTelemetry, RuntimeState, RuntimeTelemetry } from "./types.ts";
@@ -10,7 +10,6 @@ const RECENT_RESPONSES_LIMIT = 512;
 export interface RuntimeHeartbeatOptions {
   appDir?: string;
   runtimePath?: string;
-  modePath?: string;
   buildId?: string;
   buildManifestPath?: string;
   heartbeatIntervalMs?: number;
@@ -25,7 +24,6 @@ export class RuntimeHeartbeat {
   private state: RuntimeState;
   private readonly appDir: string;
   private readonly runtimePath: string;
-  private readonly modePath: string;
   private readonly buildManifestPath: string;
   private readonly heartbeatIntervalMs: number;
   private readonly onBuildMismatch: RuntimeHeartbeatOptions["onBuildMismatch"];
@@ -34,7 +32,6 @@ export class RuntimeHeartbeat {
   constructor(port: number, options: RuntimeHeartbeatOptions = {}) {
     this.appDir = options.appDir ?? APP_DIR;
     this.runtimePath = options.runtimePath ?? RUNTIME_PATH;
-    this.modePath = options.modePath ?? MODE_PATH;
     this.buildManifestPath = options.buildManifestPath ?? join(dirname(process.execPath), "build.json");
     this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? HEARTBEAT_INTERVAL_MS;
     this.onBuildMismatch = options.onBuildMismatch;
@@ -48,8 +45,9 @@ export class RuntimeHeartbeat {
       lastSeenAt: now,
       status: "starting",
       tunnelUrl: null,
-      customApiMode: true,
       lastError: null,
+      lastErrorCode: null,
+      lastErrorAt: null,
       rateLimit: null,
       telemetry: emptyTelemetry(),
       inFlightRequests: 0,
@@ -61,7 +59,6 @@ export class RuntimeHeartbeat {
   async start(): Promise<void> {
     this.stopped = false;
     await ensurePrivateDir(this.appDir);
-    this.state.customApiMode = await readCustomApiMode(this.modePath);
     await this.write();
     this.timer = setInterval(() => this.scheduleTick(), this.heartbeatIntervalMs);
   }
@@ -70,12 +67,19 @@ export class RuntimeHeartbeat {
     this.state.status = "ready";
     this.state.tunnelUrl = tunnelUrl;
     this.state.lastError = null;
+    this.state.lastErrorCode = null;
+    this.state.lastErrorAt = null;
     await this.write();
   }
 
-  async error(message: string): Promise<void> {
+  async error(
+    message: string,
+    code: NonNullable<RuntimeState["lastErrorCode"]> = "runtime_error",
+  ): Promise<void> {
     this.state.status = "error";
     this.state.lastError = message;
+    this.state.lastErrorCode = code;
+    this.state.lastErrorAt = Date.now();
     await this.write();
   }
 
@@ -188,7 +192,6 @@ export class RuntimeHeartbeat {
 
   private async tick(): Promise<void> {
     await this.checkForReplacement();
-    this.state.customApiMode = await readCustomApiMode(this.modePath);
     this.state.lastSeenAt = Date.now();
     await this.write();
   }
@@ -329,14 +332,6 @@ export function runtimeSnapshotForConfig(
     ),
     rateLimit: null,
   };
-}
-
-export async function readCustomApiMode(path = MODE_PATH): Promise<boolean> {
-  return (await readTextIfExists(path))?.trim() !== "builtins";
-}
-
-export async function writeCustomApiMode(enabled: boolean): Promise<void> {
-  await atomicWritePrivate(MODE_PATH, enabled ? "local\n" : "builtins\n");
 }
 
 export function replacementBuildId(runningBuildId: string, manifest: unknown): string | null {

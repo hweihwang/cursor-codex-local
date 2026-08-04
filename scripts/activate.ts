@@ -98,15 +98,13 @@ async function activateLocked(args: string[], uid: number): Promise<void> {
     const runtime = await waitForRuntime(manifest.buildId, 150_000);
     await verifyActivatedBoundary(runtime.port, manifest.buildId);
 
-    const activeHelpers = await waitForLiveHelpers(manifest.buildId, 20_000, helpersBeforeInstall > 0);
+    await waitForLiveHelpers(manifest.buildId, 20_000, helpersBeforeInstall > 0);
     if (await computeBuildId(root) !== manifest.buildId) throw new Error("source changed during activation; rerun activation");
     await launchAgent.commit();
     if (previousInstall) await rm(previousInstall, { recursive: true, force: true }).catch(() => {});
-    process.stdout.write(
-      `Activated ${manifest.buildId.slice(0, 12)}.\n`
-      + `Proxy: PID ${runtime.pid}, ready on ${runtime.tunnelUrl ?? `http://127.0.0.1:${runtime.port}`}\n`
-      + `Cursor helper: installed${activeHelpers > 0 ? ` and active in ${activeHelpers} window${activeHelpers === 1 ? "" : "s"}` : "; it will load this build when desktop Cursor opens"}\n`,
-    );
+    process.stdout.write(runtime.status === "ready"
+      ? "Ready.\n"
+      : "Installed. Add a provider in the opened app.\n");
   } catch (error) {
     const restore = async (): Promise<void> => {
       if (installationCommitted) await rollbackInstallation(previousInstall, installDir);
@@ -175,8 +173,11 @@ async function verifyActivatedBoundary(port: number, buildId: string): Promise<v
     const id = model && typeof model === "object" ? (model as { id?: unknown }).id : null;
     return typeof id === "string" ? [id] : [];
   }) : [];
-  if (!modelsResponse.ok || !published.some((model) => expected.has(model))) {
-    throw new Error("authenticated /v1/models did not publish a ready configured model with the current Keychain key");
+  if (!modelsResponse.ok) throw new Error("authenticated /v1/models failed with the current Keychain key");
+  if (expected.size === 0) {
+    if (published.length > 0) throw new Error("authenticated /v1/models published an unconfigured model");
+  } else if (!published.some((model) => expected.has(model))) {
+    throw new Error("authenticated /v1/models did not publish a ready configured model");
   }
 }
 
@@ -205,6 +206,7 @@ export async function waitForRuntime(
       && isAlive(last.pid);
     if (currentBuildIsLive) {
       if (last!.status === "ready") return last!;
+      if (last!.status === "error" && Array.isArray(last!.providers) && last!.providers.length === 0) return last!;
       const noReadyReason = activationNoReadyReason(last);
       if (noReadyReason) throw new Error(`activated proxy has no ready providers: ${noReadyReason}`);
     }
@@ -226,6 +228,7 @@ export function activationNoReadyReason(runtime: RuntimeRecord | null): string |
     ) return null;
     providers.push({ name: provider.name, ready: provider.ready, reason: provider.reason });
   }
+  if (providers.length === 0) return null;
   if (providers.some((provider) => provider.ready)) return null;
   const reasons = providers.map((provider) => `${provider.name}: ${provider.reason ?? "not ready"}`).join("; ");
   return safeRuntimeDiagnostic(reasons || runtime.lastError) ?? "no providers are configured";

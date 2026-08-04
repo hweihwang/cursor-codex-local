@@ -56,15 +56,13 @@ describe("standalone Cursor API-mode fallback", () => {
     })).toBe("enabled");
   });
 
-  test("honors built-in mode and rejects a symlinked Cursor database", async () => {
+  test("disables without a usable endpoint and rejects a symlinked Cursor database", async () => {
     const fixture = await createFixture(true);
-    await writeFile(fixture.mode, "builtins\n");
-    expect(await reconcileCursorApiMode("https://cursor-codex.example/v1", fixture.options)).toBe("disabled");
+    expect(await reconcileCursorApiMode(null, fixture.options)).toBe("disabled");
     expect(readState(fixture.db).useOpenAIKey).toBe(0);
 
     const linked = join(directory!, "linked.vscdb");
     await symlink(fixture.db, linked);
-    await writeFile(fixture.mode, "local\n");
     expect(await reconcileCursorApiMode("https://cursor-codex.example/v1", {
       ...fixture.options,
       stateDbPath: linked,
@@ -74,7 +72,7 @@ describe("standalone Cursor API-mode fallback", () => {
 });
 
 describe("Cursor configuration synchronization", () => {
-  test("automatically applies a ready local configuration only while bridge requests are idle", async () => {
+  test("automatically applies a ready bridge configuration only while bridge requests are idle", async () => {
     const fixture = await createFixture(false);
     const target = configurationTarget();
     const common = {
@@ -85,23 +83,15 @@ describe("Cursor configuration synchronization", () => {
     };
     expect(await applyCursorConfigurationIfIdle(target.config, target.runtime, {
       ...common,
-      localMode: false,
-      inFlightRequests: 0,
-    })).toBe("builtins");
-    expect(await applyCursorConfigurationIfIdle(target.config, target.runtime, {
-      ...common,
-      localMode: true,
       inFlightRequests: 1,
     })).toBe("busy");
     expect(readFullState(fixture.db).openAIBaseUrl).toBe("https://cursor-codex.example/v1");
     expect(await applyCursorConfigurationIfIdle(target.config, target.runtime, {
       ...common,
-      localMode: true,
       inFlightRequests: 0,
     })).toBe("applied");
     expect(await applyCursorConfigurationIfIdle(target.config, target.runtime, {
       ...common,
-      localMode: true,
       inFlightRequests: 0,
     })).toBe("unchanged");
   });
@@ -320,6 +310,15 @@ describe("Cursor configuration synchronization", () => {
       lockPath: fixture.options.lockPath,
       now: target.now,
     })).rejects.toMatchObject({ status: 409 });
+    expect(await inspectCursorConfiguration(target.config, { ...target.runtime, tunnelUrl: null }, {
+      stateDbPath: fixture.db,
+      now: target.now,
+    })).toMatchObject({
+      available: false,
+      synchronized: false,
+      configuredBaseUrl: "https://cursor-codex.example/v1",
+      useOpenAIKey: false,
+    });
     await expect(synchronizeCursorConfiguration(target.config, { ...target.runtime, tunnelUrl: null }, {
       stateDbPath: fixture.db,
       lockPath: fixture.options.lockPath,
@@ -434,13 +433,11 @@ async function createFixture(
 ): Promise<{
   db: string;
   helperState: string;
-  mode: string;
-  options: { stateDbPath: string; helperStatePath: string; modePath: string; lockPath: string };
+  options: { stateDbPath: string; helperStatePath: string; lockPath: string };
 }> {
   directory = await mkdtemp(join(tmpdir(), "cursor-codex-local-api-mode-"));
   const db = join(directory, "state.vscdb");
   const helperState = join(directory, "helper-windows.json");
-  const mode = join(directory, "mode");
   const lockPath = join(directory, "cursor-api-mode.lock");
   const value = JSON.stringify(initial ?? {
     useOpenAIKey: enabled,
@@ -458,12 +455,10 @@ INSERT INTO ItemTable(key, value) VALUES (
   'src.vs.platform.reactivestorage.browser.reactiveStorageServiceImpl.persistentStorage.applicationUser',
   '${value}'
 );${draftSql}`);
-  await writeFile(mode, "local\n");
   return {
     db,
     helperState,
-    mode,
-    options: { stateDbPath: db, helperStatePath: helperState, modePath: mode, lockPath },
+    options: { stateDbPath: db, helperStatePath: helperState, lockPath },
   };
 }
 
@@ -493,7 +488,6 @@ function configurationTarget(): { config: ProvidersConfig; runtime: RuntimeState
     lastSeenAt: now,
     status: "ready",
     tunnelUrl: "https://new.trycloudflare.com",
-    customApiMode: true,
     lastError: null,
     rateLimit: null,
     telemetry: {},

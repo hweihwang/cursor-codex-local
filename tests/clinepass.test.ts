@@ -1,10 +1,14 @@
 import { describe, expect, test } from "bun:test";
-import { CLINEPASS_MODELS, ClinePassClient, ClinePassPool, resolveClinePassModel } from "../src/clinepass.ts";
+import { ClinePassClient, ClinePassPool, type ClinePassModel } from "../src/clinepass.ts";
 import { createRequestHandler } from "../src/server.ts";
 import type { JsonObject, ResponseTelemetry, UpstreamAttemptTelemetry } from "../src/types.ts";
 import { clineTestServerDependencies } from "./provider-test-helpers.ts";
 
-const KIMI = CLINEPASS_MODELS[0]!;
+const KIMI: ClinePassModel = {
+  publicId: "ccl-kimi-k3",
+  upstreamId: "cline-pass/kimi-k3",
+  displayName: "Kimi K3 (ClinePass)",
+};
 
 function chatCompletion(model = KIMI.upstreamId): JsonObject {
   return {
@@ -46,13 +50,6 @@ function request(path: string, init: RequestInit = {}): Request {
 }
 
 describe("ClinePass models", () => {
-  test("resolves only published ClinePass model ids", () => {
-    expect(resolveClinePassModel("ccl-kimi-k3")?.upstreamId).toBe("cline-pass/kimi-k3");
-    expect(resolveClinePassModel("cline-pass/kimi-k3")?.publicId).toBe("ccl-kimi-k3");
-    expect(resolveClinePassModel("ccl-gpt-5.6-sol-max")).toBeUndefined();
-    expect(resolveClinePassModel(undefined)).toBeUndefined();
-  });
-
   test("rejects insecure base URLs", () => {
     expect(() => new ClinePassClient({ apiKey: "k", baseUrl: "http://api.cline.bot/api/v1" })).toThrow("HTTPS");
     expect(() => new ClinePassClient({ apiKey: "k", baseUrl: "https://user:pw@api.cline.bot/api/v1" })).toThrow("credentials");
@@ -260,7 +257,7 @@ describe("ClinePass chat completions", () => {
     await admitted.response.body?.cancel();
   });
 
-  test("reports run-safe Chat context, usage, cost, attempts, and only trailing tool results", async () => {
+  test("reports Chat context, usage, cost, attempts, and only trailing tool results", async () => {
     const completion = chatCompletion();
     completion.usage = {
       prompt_tokens: 210_090,
@@ -303,12 +300,7 @@ describe("ClinePass chat completions", () => {
     await send("same-run");
     await send("different-run");
     await send("same-run", "divergent result");
-    expect(snapshots.map(({ requestNumber, runNumber, branchNumber }) => ({ requestNumber, runNumber, branchNumber }))).toEqual([
-      { requestNumber: 1, runNumber: 1, branchNumber: 1 },
-      { requestNumber: 2, runNumber: 1, branchNumber: 1 },
-      { requestNumber: 3, runNumber: 2, branchNumber: 1 },
-      { requestNumber: 4, runNumber: 1, branchNumber: 2 },
-    ]);
+    expect(snapshots).toHaveLength(4);
     expect(snapshots[0]).toMatchObject({
       contextWindowTokens: 1_000_000,
       clientToolResults: 1,
@@ -350,9 +342,6 @@ describe("ClinePass chat completions", () => {
     expect(upstreamCancelled).toBeTrue();
     expect(snapshots).toHaveLength(1);
     expect(snapshots[0]).toMatchObject({
-      requestNumber: 1,
-      runNumber: 1,
-      branchNumber: 1,
       terminalOutcome: "client_aborted",
       status: null,
       errorCode: "client_aborted",

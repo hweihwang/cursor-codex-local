@@ -117,7 +117,7 @@ describe("provider-routed HTTP boundary", () => {
     ]);
     expect([...upstreamHeaders[0]!.keys()].sort()).toEqual(["accept", "authorization", "content-type"]);
     expect(telemetry[1]).toMatchObject({
-      providerId: id(1), providerType: "openai_responses", replayedReasoningItems: 1, turnStateReceived: false,
+      providerId: id(1), providerType: "openai_responses", replayedReasoningItems: 1,
     });
 
     const unknown = await handler(request({ model: "gpt-upstream", messages: [{ role: "user", content: "no" }] }));

@@ -51,7 +51,6 @@ describe("runtime heartbeat", () => {
       lastSeenAt: now,
       status: "ready",
       tunnelUrl: null,
-      customApiMode: true,
       lastError: null,
       rateLimit: null,
       telemetry: { recentResponses: [] },
@@ -120,7 +119,6 @@ describe("runtime heartbeat", () => {
     const heartbeat = new RuntimeHeartbeat(4321, {
       appDir: directory,
       runtimePath,
-      modePath: join(directory, "mode"),
       heartbeatIntervalMs: 60_000,
     });
     await heartbeat.start();
@@ -150,13 +148,42 @@ describe("runtime heartbeat", () => {
     }
   });
 
+  test("publishes a structured recoverable tunnel issue and clears it on recovery", async () => {
+    directory = await mkdtemp(join(tmpdir(), "cursor-codex-local-runtime-"));
+    const runtimePath = join(directory, "runtime.json");
+    const heartbeat = new RuntimeHeartbeat(4321, {
+      appDir: directory,
+      runtimePath,
+      heartbeatIntervalMs: 60_000,
+    });
+    await heartbeat.start();
+    try {
+      await heartbeat.error("quick tunnel timed out", "tunnel_unavailable");
+      expect(await readRuntimeState(runtimePath)).toMatchObject({
+        status: "error",
+        lastError: "quick tunnel timed out",
+        lastErrorCode: "tunnel_unavailable",
+        lastErrorAt: expect.any(Number),
+      });
+      await heartbeat.ready("https://recovered.trycloudflare.com");
+      expect(await readRuntimeState(runtimePath)).toMatchObject({
+        status: "ready",
+        tunnelUrl: "https://recovered.trycloudflare.com",
+        lastError: null,
+        lastErrorCode: null,
+        lastErrorAt: null,
+      });
+    } finally {
+      await heartbeat.stop();
+    }
+  });
+
   test("persists the latest rate-limit snapshot and removes it on stop", async () => {
     directory = await mkdtemp(join(tmpdir(), "cursor-codex-local-runtime-"));
     const runtimePath = join(directory, "runtime.json");
     const heartbeat = new RuntimeHeartbeat(4321, {
       appDir: directory,
       runtimePath,
-      modePath: join(directory, "mode"),
       heartbeatIntervalMs: 60_000,
     });
     const first = {
@@ -208,7 +235,6 @@ describe("runtime heartbeat", () => {
     const heartbeat = new RuntimeHeartbeat(4321, {
       appDir: directory,
       runtimePath,
-      modePath: join(directory, "mode"),
       heartbeatIntervalMs: 60_000,
     });
     const first = {
@@ -235,7 +261,6 @@ describe("runtime heartbeat", () => {
     const heartbeat = new RuntimeHeartbeat(4321, {
       appDir: directory,
       runtimePath,
-      modePath: join(directory, "mode"),
       heartbeatIntervalMs: 60_000,
     });
     const latest = {
@@ -260,7 +285,6 @@ describe("runtime heartbeat", () => {
     const heartbeat = new RuntimeHeartbeat(4321, {
       appDir: directory,
       runtimePath,
-      modePath: join(directory, "mode"),
       heartbeatIntervalMs: 60_000,
     });
     const response = {
@@ -272,22 +296,14 @@ describe("runtime heartbeat", () => {
       httpFallbackReason: null,
       previousResponseReused: true,
       websocketContinuation: "reused" as const,
-      cacheMode: "key-only",
-      cacheFallback: false,
-      responsesLiteHeader: false,
-      turnStateReused: true,
-      turnStateReceived: false,
       replayedReasoningItems: 1,
       clientToolResults: 2,
-      nativeWebSearchAvailable: true,
-      nativeWebSearchInjected: true,
       nativeWebSearchFallback: false,
       suppressedClientWebSearchTools: 1,
       elapsedMs: 8_000,
       firstOutputMs: 2_000,
       requestBytes: 42_000,
       contextWindowTokens: 1_000_000,
-      maxOutputTokens: 64_000,
       upstreamAttempts: [
         { attempt: 1, transport: "http" as const, credentialPosition: 1, startedMs: 0, elapsedMs: 20, status: 401, outcome: "auth_error" as const, retryAfterMs: null },
         { attempt: 2, transport: "http" as const, credentialPosition: 2, startedMs: 20, elapsedMs: 30, status: 200, outcome: "succeeded" as const, retryAfterMs: null },
@@ -301,13 +317,9 @@ describe("runtime heartbeat", () => {
         cost: 0.25,
       },
       output: {
-        items: 3,
         clientToolCalls: 2,
         webSearchCalls: 1,
         urlCitations: 1,
-        reasoningItems: 1,
-        encryptedReasoningItems: 1,
-        reasoningSummaries: 1,
       },
     };
     await heartbeat.start();
@@ -330,13 +342,9 @@ describe("runtime heartbeat", () => {
         upstreamAttempts: [],
         usage: null,
         output: {
-          items: 0,
           clientToolCalls: 0,
           webSearchCalls: 0,
           urlCitations: 0,
-          reasoningItems: 0,
-          encryptedReasoningItems: 0,
-          reasoningSummaries: 0,
         },
         observedAt: response.observedAt + 2,
       });

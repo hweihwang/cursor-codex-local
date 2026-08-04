@@ -42,13 +42,9 @@ export type WebSocketContinuation =
   | "context_changed";
 
 export interface ResponseOutputTelemetry {
-  items: number;
   clientToolCalls: number;
   webSearchCalls: number;
   urlCitations: number;
-  reasoningItems: number;
-  encryptedReasoningItems: number;
-  reasoningSummaries: number;
 }
 
 export type UpstreamAttemptOutcome = "succeeded" | "fallback" | "auth_error" | "quota_error" | "retryable_error" | "request_error" | "aborted";
@@ -66,9 +62,6 @@ export interface UpstreamAttemptTelemetry {
 
 export interface ResponseTelemetry {
   observedAt: number;
-  requestNumber?: number;
-  runNumber?: number;
-  branchNumber?: number;
   terminalOutcome?: "completed" | "client_aborted" | "request_error" | "upstream_error";
   status?: number | null;
   errorCode?: string | null;
@@ -81,22 +74,14 @@ export interface ResponseTelemetry {
   httpFallbackReason: HttpFallbackReason | null;
   previousResponseReused: boolean;
   websocketContinuation: WebSocketContinuation | null;
-  cacheMode: string | null;
-  cacheFallback: boolean;
-  responsesLiteHeader: boolean;
-  turnStateReused: boolean;
-  turnStateReceived: boolean;
   replayedReasoningItems: number;
   clientToolResults: number;
-  nativeWebSearchAvailable: boolean;
-  nativeWebSearchInjected: boolean;
   nativeWebSearchFallback: boolean;
   suppressedClientWebSearchTools: number;
   elapsedMs: number;
   firstOutputMs: number | null;
   requestBytes?: number;
   contextWindowTokens?: number | null;
-  maxOutputTokens?: number | null;
   upstreamAttempts?: UpstreamAttemptTelemetry[];
   usage: Usage | null;
   output: ResponseOutputTelemetry;
@@ -155,8 +140,9 @@ export interface RuntimeState {
   lastSeenAt: number;
   status: "starting" | "ready" | "draining" | "error";
   tunnelUrl: string | null;
-  customApiMode: boolean;
   lastError: string | null;
+  lastErrorCode?: "tunnel_unavailable" | "providers_unavailable" | "runtime_error" | null;
+  lastErrorAt?: number | null;
   rateLimit: RateLimitSnapshot | null;
   telemetry: RuntimeTelemetry;
   inFlightRequests?: number;

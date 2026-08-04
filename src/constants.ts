@@ -7,7 +7,6 @@ export const APP_VERSION = packageJson.version;
 export const APP_DIR = join(homedir(), ".cursor-codex-local");
 export const CONFIG_PATH = join(APP_DIR, "config.json");
 export const RUNTIME_PATH = join(APP_DIR, "runtime.json");
-export const MODE_PATH = join(APP_DIR, "mode");
 export const HELPER_STATE_PATH = join(APP_DIR, "helper-windows.json");
 export const CURSOR_API_MODE_LOCK_PATH = join(APP_DIR, "cursor-api-mode.lock");
 export const CURSOR_STATE_DB_PATH = join(homedir(), "Library", "Application Support", "Cursor", "User", "globalStorage", "state.vscdb");

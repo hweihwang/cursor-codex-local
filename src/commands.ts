@@ -23,7 +23,7 @@ import { installationId } from "./installation.ts";
 import { acquireProcessLock } from "./process-lock.ts";
 import { ProviderConfigStore, type ProvidersConfig } from "./provider-config.ts";
 import { ProviderRegistry } from "./provider-registry.ts";
-import { readRuntimeState, runtimeIsFreshState, runtimeProviderSummaries, writeCustomApiMode } from "./runtime.ts";
+import { readRuntimeState, runtimeIsFreshState, runtimeProviderSummaries } from "./runtime.ts";
 import { ProviderCredentialStore, ProxyKeyStore } from "./security/keychain.ts";
 
 export interface SetupOptions {
@@ -74,7 +74,8 @@ export async function findCloudflared(): Promise<string | null> {
 export async function runSetup(options: SetupOptions = {}): Promise<SetupResult> {
   if (process.platform !== "darwin") throw new Error("cursor-codex-local currently supports macOS only");
   await ensurePrivateDir(APP_DIR);
-  const providerConfig = await new ProviderConfigStore().readOrMigrate({
+  await removeIfExists(join(APP_DIR, "mode"));
+  await new ProviderConfigStore().readOrMigrate({
     readLegacyClinePassCredential: async (slot) => {
       const service = clinePassKeychainServices()[slot - 1];
       return service ? new ProxyKeyStore({ service }).get() : null;
@@ -96,14 +97,8 @@ export async function runSetup(options: SetupOptions = {}): Promise<SetupResult>
   if (await install.exited !== 0) throw new Error("Cursor helper installation failed");
   const cliPath = options.cliPath ?? (basename(process.execPath) === APP_NAME ? process.execPath : null);
   const link = cliPath ? await installCliSymlink(cliPath) : { status: "skipped" as const };
-  const command = link.status === "installed" || link.status === "existing" ? APP_NAME : cliPath;
   process.stdout.write(
-    `Setup complete.\n` +
-    `Providers configured: ${providerConfig.providers.length}\n` +
-    `Proxy key: ${key.created ? "created" : "already present"} in macOS Keychain\n` +
-    `cloudflared: ${tunnel ? cloudflared : "not required (--no-tunnel)"}\n` +
-    (link.status === "collision" ? `CLI link: ${CLI_SYMLINK_PATH} already belongs to another program\n` : "") +
-    (command ? `Run: ${command}\n` : ""),
+    `Setup complete.${link.status === "collision" ? ` ${CLI_SYMLINK_PATH} already belongs to another program.` : ""}\n`,
   );
   return { key: key.key, installationId: id };
 }
@@ -135,7 +130,6 @@ export async function revokeProxyKey(): Promise<boolean> {
   return withLifecycleLock(async () => {
     await stopManagedProxy(true);
     const deleted = await new ProxyKeyStore().delete();
-    await writeCustomApiMode(false);
     await removeIfExists(HELPER_STATE_PATH);
     await reconcileCursorApiMode(null).catch(() => {});
     process.stdout.write(deleted ? "Proxy key revoked and the managed proxy stopped.\n" : "Proxy key was already absent; the managed proxy is stopped.\n");
@@ -173,24 +167,17 @@ export async function printModels(json = false): Promise<void> {
   }
 }
 
-export async function setMode(mode: "local" | "builtins"): Promise<void> {
-  await withLifecycleLock(async () => {
-    await writeCustomApiMode(mode === "local");
-    process.stdout.write(mode === "local" ? "Cursor custom API mode enabled.\n" : "Cursor built-in model mode enabled.\n");
-  });
-}
-
 export async function runUninstall(keepConfig = false): Promise<void> {
   if (process.platform !== "darwin") throw new Error("cursor-codex-local currently supports macOS only");
   const errors: string[] = [];
   let preserveConfigForCredentialCleanup = keepConfig;
-  await writeCustomApiMode(false).catch((error) => errors.push(errorMessage(error)));
   await stopManagedProxy(true);
+  await removeIfExists(join(APP_DIR, "mode")).catch((error) => errors.push(errorMessage(error)));
   await removeIfExists(HELPER_STATE_PATH).catch((error) => errors.push(errorMessage(error)));
-  await reconcileCursorApiMode(null).catch((error) => errors.push(`could not restore Cursor built-in mode: ${errorMessage(error)}`));
+  await reconcileCursorApiMode(null).catch((error) => errors.push(`could not disable Cursor custom API routing: ${errorMessage(error)}`));
   await uninstallCursorHelper().catch((error) => errors.push(errorMessage(error)));
   await removeIfExists(HELPER_STATE_PATH).catch((error) => errors.push(errorMessage(error)));
-  await reconcileCursorApiMode(null).catch((error) => errors.push(`could not confirm Cursor built-in mode: ${errorMessage(error)}`));
+  await reconcileCursorApiMode(null).catch((error) => errors.push(`could not confirm Cursor custom API routing is disabled: ${errorMessage(error)}`));
   if (!keepConfig) {
     const providerConfig = await new ProviderConfigStore().read().catch((error) => {
       errors.push(`could not read provider config for credential cleanup: ${errorMessage(error)}`);
@@ -216,7 +203,7 @@ export async function runUninstall(keepConfig = false): Promise<void> {
   if (errors.length > 0) throw new Error(`uninstall completed with errors: ${errors.join("; ")}`);
   process.stdout.write(keepConfig
     ? "Uninstalled cursor-codex-local while preserving provider config, installation identity, and project provider credentials.\n"
-    : "Uninstalled cursor-codex-local, restored Cursor built-in mode, and removed project-owned credentials.\n");
+    : "Uninstalled cursor-codex-local, disabled Cursor custom API routing, and removed project-owned credentials.\n");
 }
 
 export function projectCredentialReferences(config: ProvidersConfig): Array<{ providerId: string; credentialId: string }> {
@@ -346,6 +333,10 @@ export async function restartProxy(): Promise<"restarted" | "stopped" | "not-run
   return "stopped";
 }
 
+export async function restartManagedProxy(): Promise<"restarted" | "stopped" | "not-running"> {
+  return withLifecycleLock(() => restartProxy());
+}
+
 export async function stopDirectProcess(pid: number, options: DirectProcessStopOptions = {}): Promise<void> {
   if (!Number.isSafeInteger(pid) || pid <= 0) throw new Error(`invalid proxy process id: ${pid}`);
   if (pid === process.pid && options.kill === undefined) throw new Error("refusing to stop the current control process");
@@ -386,10 +377,6 @@ function expireClipboard(secret: string): void {
   child.stdin.write(`${secret}\n`);
   child.stdin.end();
   child.unref();
-}
-
-function mask(value: string): string {
-  return value.length <= 8 ? "********" : `${value.slice(0, 4)}…${value.slice(-4)}`;
 }
 
 function errorMessage(error: unknown): string {

@@ -120,8 +120,7 @@ describe("provider CLI", () => {
     expect(await command(["credential", "remove", "Responses", secondaryId!])).toContain("Removed credential");
     expect(await command([
       "model", "add", "Responses", "--alias", "responses-two", "--upstream-model", "gpt-two",
-      "--context-window", "1000000", "--max-output", "64000", "--capability-source", "live_probe",
-      "--verified-at", "2026-08-03", "--cursor-max-mode",
+      "--context-window", "1000000", "--max-output", "64000", "--cursor-max-mode",
     ]))
       .toContain("Added model responses-two");
     expect(await command(["model", "edit", "responses-two", "--no-cursor-max-mode"]))
@@ -129,7 +128,12 @@ describe("provider CLI", () => {
     const responsesTwo = (await setup.controls.config()).providers
       .flatMap((provider) => provider.models).find((model) => model.alias === "responses-two");
     expect(responsesTwo).toMatchObject({
-      capabilities: { contextWindowTokens: 1_000_000, maxOutputTokens: 64_000, source: "live_probe", verifiedAt: "2026-08-03" },
+      capabilities: {
+        contextWindowTokens: 1_000_000,
+        maxOutputTokens: 64_000,
+        source: "operator_override",
+        verifiedAt: new Date().toISOString().slice(0, 10),
+      },
       cursorMaxMode: false,
     });
     expect(await command(["model", "remove", "responses-two"])).toContain("Removed model responses-two");
@@ -181,8 +185,9 @@ describe("provider CLI", () => {
       { args: ["credential", "remove", "provider"], message: "usage:" },
       { args: ["model", "add"], message: "usage:" },
       { args: ["model", "edit", "one", "--cursor-max-mode", "--no-cursor-max-mode"], message: "flags conflict" },
-      { args: ["model", "edit", "one", "--clear-capabilities", "--verified-at", "2026-08-03"], message: "conflicts" },
-      { args: ["model", "edit", "one", "--capability-source", "live_probe"], message: "--context-window is required" },
+      { args: ["model", "edit", "one", "--clear-capabilities", "--max-output", "100"], message: "conflicts" },
+      { args: ["model", "edit", "one", "--verified-at", "2026-08-03"], message: "unknown option" },
+      { args: ["model", "edit", "one", "--capability-source", "live_probe"], message: "unknown option" },
       { args: ["model", "remove"], message: "usage:" },
       { args: ["default", "set"], message: "usage:" },
       { args: ["default", "other", "alias"], message: "usage:" },
@@ -248,7 +253,6 @@ describe("provider CLI", () => {
       lastSeenAt: Date.now(),
       status: "ready",
       tunnelUrl: null,
-      customApiMode: true,
       lastError: null,
       rateLimit: null,
       telemetry: {},
@@ -294,7 +298,6 @@ describe("provider CLI", () => {
       lastSeenAt: Date.now(),
       status: "ready",
       tunnelUrl: "https://current.trycloudflare.com",
-      customApiMode: true,
       lastError: null,
       rateLimit: null,
       telemetry: {},
@@ -361,7 +364,6 @@ describe("provider CLI", () => {
       lastSeenAt: Date.now(),
       status: "ready",
       tunnelUrl: null,
-      customApiMode: true,
       lastError: null,
       rateLimit: null,
       telemetry: {},

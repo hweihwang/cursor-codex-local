@@ -4,7 +4,7 @@ import { clinePassKeychainServices } from "./clinepass.ts";
 import { restartProxy } from "./commands.ts";
 import { inspectCursorConfiguration, type CursorConfigurationStatus } from "./cursor-api-mode.ts";
 import { ProviderControls, type AddProviderInput, type MutationOutcome } from "./provider-controls.ts";
-import { MODEL_CAPABILITY_SOURCES, type ModelCapabilities, type ModelCapabilitySource } from "./provider-config.ts";
+import type { ModelCapabilities } from "./provider-config.ts";
 import { runtimeSnapshotForConfig, unavailableProviderSummaries } from "./runtime.ts";
 import { ProxyKeyStore } from "./security/keychain.ts";
 
@@ -67,7 +67,6 @@ async function providerCommand(
     const { positional, values, flags } = parseArguments(args, new Set([
       "--type", "--name", "--base-url", "--codex-home", "--alias", "--upstream-model",
       "--reasoning-effort", "--chat-compatibility", "--credential-label", "--context-window", "--max-output",
-      "--capability-source", "--verified-at",
     ]), new Set(["--native-web-search", "--cursor-max-mode"]));
     if (positional.length) throw new Error("provider add accepts flags only");
     const type = await required(values.get("--type"), "Provider type");
@@ -185,7 +184,6 @@ async function modelCommand(action: string | undefined, args: string[], controls
   if (action === "add") {
     const { positional, values, flags } = parseArguments(args, new Set([
       "--alias", "--upstream-model", "--reasoning-effort", "--chat-compatibility", "--context-window", "--max-output",
-      "--capability-source", "--verified-at",
     ]), new Set(["--cursor-max-mode"]));
     if (positional.length !== 1) throw new Error("usage: cursor-codex-local model add <provider> [flags]");
     const compatibility = values.get("--chat-compatibility");
@@ -204,7 +202,7 @@ async function modelCommand(action: string | undefined, args: string[], controls
   }
   if (action === "edit") {
     const { positional, values, flags } = parseArguments(args, new Set([
-      "--context-window", "--max-output", "--capability-source", "--verified-at",
+      "--context-window", "--max-output",
     ]), new Set(["--cursor-max-mode", "--no-cursor-max-mode", "--clear-capabilities"]));
     if (positional.length !== 1) throw new Error("usage: cursor-codex-local model edit <alias> [capability flags]");
     if (flags.has("--cursor-max-mode") && flags.has("--no-cursor-max-mode")) throw new Error("Cursor Max Mode flags conflict");
@@ -249,7 +247,6 @@ async function statusCommand(
   const cursor = await inspectCursor(config, runtime).catch((error) => unavailableCursorStatus(error));
   const defaultProvider = runtime?.providers?.find((provider) => provider.aliases.includes(config.defaultModel ?? ""));
   const endToEndReady = runtime?.status === "ready"
-    && runtime.customApiMode
     && defaultProvider?.ready === true
     && cursor.synchronized;
   const status = {
@@ -345,20 +342,14 @@ function modelMetadataFlags(
 ): { capabilities?: ModelCapabilities; cursorMaxMode?: boolean } {
   const context = values.get("--context-window");
   const maxOutput = values.get("--max-output");
-  const sourceValue = values.get("--capability-source");
-  const verifiedAt = values.get("--verified-at");
-  if (!context && (maxOutput || sourceValue || verifiedAt)) throw new Error("--context-window is required with capability metadata");
+  if (!context && maxOutput) throw new Error("--context-window is required with capability metadata");
   let capabilities: ModelCapabilities | undefined;
   if (context) {
-    const source = (sourceValue ?? "operator_override") as ModelCapabilitySource;
-    if (!MODEL_CAPABILITY_SOURCES.includes(source)) {
-      throw new Error(`--capability-source must be ${MODEL_CAPABILITY_SOURCES.join(", ")}`);
-    }
     capabilities = {
       contextWindowTokens: positiveInteger(context, "--context-window"),
       ...(maxOutput ? { maxOutputTokens: positiveInteger(maxOutput, "--max-output") } : {}),
-      source,
-      verifiedAt: verifiedAt ?? new Date().toISOString().slice(0, 10),
+      source: "operator_override",
+      verifiedAt: new Date().toISOString().slice(0, 10),
     };
   }
   return {

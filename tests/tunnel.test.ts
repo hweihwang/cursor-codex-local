@@ -300,7 +300,7 @@ describe("quick tunnel", () => {
       restart: async (signal) => {
         restartSignal = signal;
         enteredRestart();
-        await new Promise<void>((resolve, reject) => {
+        await new Promise<void>((_, reject) => {
           signal.addEventListener("abort", () => reject(signal.reason), { once: true });
         });
         throw new Error("unreachable");

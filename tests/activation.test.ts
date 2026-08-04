@@ -206,6 +206,27 @@ describe("release transactions", () => {
     })).toBeNull();
   });
 
+  test("accepts a healthy first install with no configured providers", async () => {
+    const now = 1_700_000_000_000;
+    const runtime = {
+      buildId: "new-build",
+      pid: 123,
+      port: 4321,
+      lastSeenAt: now,
+      status: "error",
+      tunnelUrl: null,
+      lastError: "No providers are ready: no providers are configured",
+      providers: [],
+    };
+    expect(activationNoReadyReason(runtime)).toBeNull();
+    await expect(waitForRuntime("new-build", 10_000, {
+      readRuntime: async () => runtime,
+      now: () => now,
+      processAlive: () => true,
+      sleep: async () => { throw new Error("should not wait"); },
+    })).resolves.toEqual(runtime);
+  });
+
   test("verifies artifact hashes and the embedded VSIX build identity", async () => {
     directory = await makeDirectory();
     const buildId = "a".repeat(64);
